@@ -17,6 +17,8 @@ public struct Attachment<Content> {
 public struct ImageAttachmentContent: Sendable, Equatable {
     enum Source: Sendable {
         case url(URL, orientation: UInt32?)
+        /// Encoded image bytes and their MIME type, as a transcript image segment holds them.
+        case data(Data, mimeType: String)
         #if canImport(CoreGraphics) && canImport(ImageIO)
             case image(CGImage, orientation: CGImagePropertyOrientation?)
         #endif
@@ -28,6 +30,8 @@ public struct ImageAttachmentContent: Sendable, Equatable {
         switch (lhs.source, rhs.source) {
         case (.url(let a, let ao), .url(let b, let bo)):
             return a == b && ao == bo
+        case (.data(let a, let am), .data(let b, let bm)):
+            return a == b && am == bm
         #if canImport(CoreGraphics) && canImport(ImageIO)
             case (.image(let a, let ao), .image(let b, let bo)):
                 return a === b && ao == bo
@@ -56,6 +60,8 @@ public struct ImageAttachmentContent: Sendable, Equatable {
                 }
             #endif
             return .init(id: id, url: url)
+        case .data(let data, let mimeType):
+            return .init(id: id, data: data, mimeType: mimeType)
         #if canImport(CoreGraphics) && canImport(ImageIO)
             case .image(let image, let orientation):
                 let bytes = NSMutableData()
@@ -98,6 +104,14 @@ extension Attachment where Content == ImageAttachmentContent {
             content = .init(source: .url(imageURL, orientation: nil))
         }
     #endif
+}
+
+extension Attachment where Content == ImageAttachmentContent {
+    /// An image from its encoded bytes and their MIME type, such as `image/jpeg`: on every
+    /// platform, as a transcript image segment holds them. The bytes are passed on as they are.
+    public init(imageData: Data, mimeType: String) {
+        content = .init(source: .data(imageData, mimeType: mimeType))
+    }
 }
 
 extension Attachment: PromptRepresentable where Content == ImageAttachmentContent {
