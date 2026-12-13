@@ -29,16 +29,6 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
     /// The default base URL for OpenAI's API.
     public static let defaultBaseURL = URL(string: "https://api.openai.com/v1/")!
 
-    /// Encodes a request body with its object keys sorted at every level,
-    /// so the same request encodes to the same bytes every time.
-    /// This keeps the prompt prefix stable,
-    /// which lets a provider's prompt cache hit when it matches on that prefix.
-    static func encodeBody(_ value: some Encodable) throws -> Data {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = .sortedKeys
-        return try encoder.encode(value)
-    }
-
     /// The OpenAI API variant to use.
     public enum APIVariant: Sendable {
         /// When selected, use the Chat Completions API.
@@ -602,7 +592,7 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
             )
 
             let url = baseURL.appendingPathComponent("chat/completions")
-            let body = try Self.encodeBody(params)
+            let body = try encodeRequestBody(params)
             let resp: ChatCompletions.Response = try await transport.fetch(
                 HTTPRequest(method: .post, url: url, headerFields: buildHeaders()),
                 body: body
@@ -783,7 +773,7 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                 stream: false
             )
 
-            let body = try Self.encodeBody(params)
+            let body = try encodeRequestBody(params)
             let resp: Responses.Response = try await transport.fetch(
                 HTTPRequest(method: .post, url: url, headerFields: buildHeaders()),
                 body: body
@@ -990,7 +980,7 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                                 includeUsage: baseURL.host == Self.defaultBaseURL.host
                             )
                         }
-                        let body = try Self.encodeBody(params)
+                        let body = try encodeRequestBody(params)
                         let url = baseURL.appendingPathComponent(path)
                         let headers: HTTPFields = buildHeaders()
                         var toolCalls: [OpenAIToolCall] = []
@@ -1352,6 +1342,7 @@ private enum Responses {
         ]
 
         var outputs: [JSONValue] = []
+        var instructionParts: [String] = []
         for msg in messages {
             switch msg.role {
             case .user:
@@ -1448,19 +1439,22 @@ private enum Responses {
                 let systemMessage = msg
                 switch systemMessage.content {
                 case .text(let text):
-                    body["instructions"] = .string(text)
+                    if !text.isEmpty { instructionParts.append(text) }
                 case .blocks(let blocks):
                     // Concatenate text blocks for instructions; ignore images
                     let text = blocks.compactMap { if case .text(let t) = $0 { return t } else { return nil } }.joined(
                         separator: "\n"
                     )
-                    if !text.isEmpty { body["instructions"] = .string(text) }
+                    if !text.isEmpty { instructionParts.append(text) }
                 }
 
             case .assistant:
                 let text = msg.responsesAssistantText
                 if !text.isEmpty { outputs.append(assistantInputItem(text: text)) }
             }
+        }
+        if !instructionParts.isEmpty {
+            body["instructions"] = .string(instructionParts.joined(separator: "\n"))
         }
         body["input"] = .array(outputs)
 

@@ -142,21 +142,20 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
                 var arr = try container.nestedUnkeyedContainer(forKey: key)
                 var names: [String] = []
                 while !arr.isAtEnd {
-                    do {
-                        let nested = try arr.nestedContainer(keyedBy: ToolDescriptorCodingKeys.self)
-                        let typeStr = try nested.decode(String.self, forKey: .type)
-                        guard typeStr == "function" else {
-                            throw DecodingError.dataCorruptedError(
-                                forKey: key,
-                                in: container,
-                                debugDescription: "Unsupported tool descriptor type: \(typeStr)"
-                            )
-                        }
-                        names.append(try nested.decode(String.self, forKey: .name))
-                    } catch {
-                        let name = try arr.decode(String.self)
+                    if let name = try? arr.decode(String.self) {
                         names.append(name)
+                        continue
                     }
+                    let nested = try arr.nestedContainer(keyedBy: ToolDescriptorCodingKeys.self)
+                    let typeStr = try nested.decode(String.self, forKey: .type)
+                    guard typeStr == "function" else {
+                        throw DecodingError.dataCorruptedError(
+                            forKey: key,
+                            in: container,
+                            debugDescription: "Unsupported tool descriptor type: \(typeStr)"
+                        )
+                    }
+                    names.append(try nested.decode(String.self, forKey: .name))
                 }
                 return names
             }
@@ -590,7 +589,7 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
                             options: requestContext.options,
                             stream: true
                         )
-                        let body = try JSONEncoder().encode(params)
+                        let body = try encodeRequestBody(params)
                         let events: AsyncThrowingStream<OpenResponsesStreamEvent, any Error> =
                             transport.fetchEventStream(
                                 HTTPRequest(
@@ -758,7 +757,7 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
                 options: requestContext.options,
                 stream: false
             )
-            let body = try JSONEncoder().encode(params)
+            let body = try encodeRequestBody(params)
             let resp: OpenResponsesAPI.Response = try await transport.fetch(
                 HTTPRequest(method: .post, url: url, headerFields: buildHeaders()),
                 body: body
@@ -867,6 +866,7 @@ private enum OpenResponsesAPI {
             "stream": .bool(stream),
         ]
         var input: [JSONValue] = []
+        var instructionParts: [String] = []
         for msg in messages {
             switch msg.role {
             case .user:
@@ -903,12 +903,12 @@ private enum OpenResponsesAPI {
             case .system:
                 switch msg.content {
                 case .text(let t):
-                    body["instructions"] = .string(t)
+                    if !t.isEmpty { instructionParts.append(t) }
                 case .blocks(let blocks):
                     let t = blocks.compactMap { if case .text(let s) = $0 { return s } else { return nil } }.joined(
                         separator: "\n"
                     )
-                    if !t.isEmpty { body["instructions"] = .string(t) }
+                    if !t.isEmpty { instructionParts.append(t) }
                 }
             case .assistant(let id):
                 let text = msg.text
@@ -932,6 +932,9 @@ private enum OpenResponsesAPI {
                     )
                 }
             }
+        }
+        if !instructionParts.isEmpty {
+            body["instructions"] = .string(instructionParts.joined(separator: "\n"))
         }
         body["input"] = .array(input)
 

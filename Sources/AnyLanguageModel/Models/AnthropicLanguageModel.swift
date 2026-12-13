@@ -539,7 +539,7 @@ public struct AnthropicLanguageModel: LanguageModel, ProfileRequestIdentifiedLan
             )
             let message: AnthropicMessageResponse = try await transport.fetch(
                 HTTPRequest(method: .post, url: url, headerFields: headers),
-                body: try JSONEncoder().encode(params)
+                body: try encodeRequestBody(params)
             )
             usage.add(message.usage?.reportedUsage)
 
@@ -734,7 +734,7 @@ public struct AnthropicLanguageModel: LanguageModel, ProfileRequestIdentifiedLan
                             options: requestContext.options
                         )
                         params["stream"] = .bool(true)
-                        let body = try JSONEncoder().encode(params)
+                        let body = try encodeRequestBody(params)
                         let events: AsyncThrowingStream<AnthropicStreamEvent, any Error> =
                             transport.fetchEventStream(
                                 HTTPRequest(method: .post, url: url, headerFields: headers),
@@ -1238,23 +1238,29 @@ extension Transcript {
                 }
                 appendAssistant(toolUseBlocks)
             case .toolOutput(let toolOutput):
-                // Add user message with tool result
-                messages.append(
-                    .init(
-                        role: .user,
-                        content: [
-                            .toolResult(
-                                AnthropicToolResult(
-                                    toolUseId: toolOutput.id,
-                                    content: try convertSegmentsToAnthropicContent(
-                                        toolOutput.segments,
-                                        isToolOutput: true
-                                    )
-                                )
-                            )
-                        ]
+                // Coalesce consecutive tool outputs into a single user message so every
+                // tool_use in a parallel round has its tool_result in the immediately
+                // following user message, matching in-flight tool continuation.
+                let result: AnthropicContent = .toolResult(
+                    AnthropicToolResult(
+                        toolUseId: toolOutput.id,
+                        content: try convertSegmentsToAnthropicContent(
+                            toolOutput.segments,
+                            isToolOutput: true
+                        )
                     )
                 )
+                if let last = messages.last,
+                    last.role == .user,
+                    !last.content.isEmpty,
+                    last.content.allSatisfy({
+                        if case .toolResult = $0 { true } else { false }
+                    })
+                {
+                    messages[messages.count - 1] = .init(role: .user, content: last.content + [result])
+                } else {
+                    messages.append(.init(role: .user, content: [result]))
+                }
             }
         }
         return messages
