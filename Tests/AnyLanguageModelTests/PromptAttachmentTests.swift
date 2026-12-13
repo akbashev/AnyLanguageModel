@@ -43,6 +43,22 @@ struct PromptAttachmentTests {
         }
     }
 
+    @Test func imageDataIsPassedOnAsItIs() throws {
+        let bytes = Data([0x89, 0x50, 0x4E, 0x47])
+        let prompt = AnyLanguageModel.Prompt {
+            "before"
+            AnyLanguageModel.Attachment(imageData: bytes, mimeType: "image/png")
+            "after"
+        }
+        #expect(
+            payloads(try prompt.makeTranscriptSegments()) == [
+                .text("before"), .image(.data(bytes, mimeType: "image/png")), .text("after"),
+            ])
+        #expect(
+            AnyLanguageModel.Attachment(imageData: bytes, mimeType: "image/png").content
+                == AnyLanguageModel.Attachment(imageData: bytes, mimeType: "image/png").content)
+    }
+
     @Test func emptyBuildersKeepOneEmptyTextSegment() throws {
         let built = AnyLanguageModel.Prompt {}
         let array = AnyLanguageModel.Prompt([AnyLanguageModel.Prompt]())
