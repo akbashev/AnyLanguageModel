@@ -743,6 +743,12 @@
                                 return FoundationModels.Prompt(
                                     FoundationModels.Attachment(value, orientation: orientation)
                                 )
+                            case .data(let data, let mimeType):
+                                return FoundationModels.Prompt(
+                                    try FoundationModels.Attachment<FoundationModels.ImageAttachmentContent>(
+                                        Transcript.ImageSegment(data: data, mimeType: mimeType)
+                                    )
+                                )
                             }
                         }
                     #endif
