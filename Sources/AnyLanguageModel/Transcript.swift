@@ -385,17 +385,21 @@ public struct Transcript: Sendable, Equatable, Codable {
 
         private var calls: [ToolCall]
 
-        internal var providerMetadata: [String: String]?
+        /// Opaque, provider-specific state attached to these calls as a whole, such as the text a
+        /// model wrote alongside them.
+        ///
+        /// The values are meaningful only to the model that produced them; nothing else should
+        /// interpret or modify them. Echo them back with the calls to keep the model's turn whole.
+        ///
+        /// - Note: This property is exclusive to AnyLanguageModel
+        ///   and using it means your code is no longer drop-in compatible
+        ///   with the Foundation Models framework.
+        public var providerMetadata: [String: String]?
 
-        public init<S>(id: String = UUID().uuidString, _ calls: S)
-        where S: Sequence, S.Element == ToolCall {
-            self.init(id: id, calls, providerMetadata: nil)
-        }
-
-        internal init<S>(
+        public init<S>(
             id: String = UUID().uuidString,
             _ calls: S,
-            providerMetadata: [String: String]?
+            providerMetadata: [String: String]? = nil
         ) where S: Sequence, S.Element == ToolCall {
             self.id = id
             self.calls = Array(calls)
@@ -504,21 +508,22 @@ public struct Transcript: Sendable, Equatable, Codable {
         /// Ordered prompt segments.
         public var segments: [Segment]
 
-        internal var providerMetadata: [String: String]?
+        /// Opaque, provider-specific state attached to this response, such as how its text was
+        /// split into parts.
+        ///
+        /// The values are meaningful only to the model that produced them; nothing else should
+        /// interpret or modify them.
+        ///
+        /// - Note: This property is exclusive to AnyLanguageModel
+        ///   and using it means your code is no longer drop-in compatible
+        ///   with the Foundation Models framework.
+        public var providerMetadata: [String: String]?
 
         public init(
             id: String = UUID().uuidString,
             assetIDs: [String],
-            segments: [Segment]
-        ) {
-            self.init(id: id, assetIDs: assetIDs, segments: segments, providerMetadata: nil)
-        }
-
-        internal init(
-            id: String = UUID().uuidString,
-            assetIDs: [String],
             segments: [Segment],
-            providerMetadata: [String: String]?
+            providerMetadata: [String: String]? = nil
         ) {
             self.id = id
             self.assetIDs = assetIDs

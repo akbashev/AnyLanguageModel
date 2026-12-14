@@ -194,6 +194,18 @@ struct TranscriptTests {
         #expect(decoded.providerMetadata == ["thoughtSignature": "opaque-signature"])
     }
 
+    @Test func responseAndToolCallsMetadataCanBeReadAndGivenBack() {
+        let metadata = ["provider.state": "opaque-signature"]
+        var calls = Transcript.ToolCalls([Transcript.ToolCall](), providerMetadata: metadata)
+        var response = Transcript.Response(assetIDs: [], segments: [], providerMetadata: metadata)
+        #expect(calls.providerMetadata == metadata)
+        #expect(response.providerMetadata == metadata)
+        calls.providerMetadata = nil
+        response.providerMetadata = nil
+        #expect(calls.providerMetadata == nil)
+        #expect(response.providerMetadata == nil)
+    }
+
     @Test func responseAndToolCallsRoundTripProviderMetadata() throws {
         let metadata = ["provider.state": "opaque-signature"]
         for metadata in [nil, metadata] {
