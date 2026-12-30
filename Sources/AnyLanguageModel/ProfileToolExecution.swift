@@ -102,8 +102,7 @@ extension LanguageModelSession {
             rawContent: rawContent,
             transcriptEntries: ArraySlice(prefixEntries + response.transcriptEntries),
             requests: RequestsUsage(earlier: earlierUsage, final: response.requests.final),
-            providerMetadata: providerMetadata,
-            reachedTokenLimit: response.reachedTokenLimit
+            providerMetadata: providerMetadata
         )
     }
 
@@ -182,8 +181,7 @@ extension LanguageModelSession {
                                 requests: RequestsUsage(earlier: earlierUsage, final: snapshot.requests.final),
                                 providerMetadata: providerMetadata,
                                 prepaid: snapshot.prepaid,
-                                unprepaidUsage: unprepaidUsage,
-                                reachedTokenLimit: snapshot.reachedTokenLimit
+                                unprepaidUsage: unprepaidUsage
                             )
                         )
                     }
