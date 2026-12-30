@@ -1028,7 +1028,31 @@ import Foundation
         ///
         /// Tests use this to run generation with a scripted model and tokenizer.
         internal func insertIntoCache(_ context: ModelContext) {
-            modelCache.insert(context, for: directory?.absoluteString ?? modelId)
+            modelCache.insert(Self.addingTurnEndTokens(to: context), for: directory?.absoluteString ?? modelId)
+        }
+
+        /// Adds the tokens that end a turn to the end tokens in the configuration of `context`.
+        ///
+        /// Some copies of models, such as Gemma 3 1B and Phi-3 mini, name only the end of a text there,
+        /// and would go on after their turn until the token limit.
+        /// Text responses, tool calls, and structured responses all read the configuration.
+        private static func addingTurnEndTokens(to context: ModelContext) -> ModelContext {
+            var context = context
+            let tokenizer = context.tokenizer
+            context.configuration.eosTokenIds.formUnion(
+                turnEndTokens { token in
+                    // Some tokenizers return the unknown token's ID for a token that they don't have.
+                    guard let id = tokenizer.convertTokenToId(token), tokenizer.convertIdToToken(id) == token
+                    else { return nil }
+                    // An `<|end|>` that isn't a control token can end a part of the turn,
+                    // such as the thought, with the answer after it.
+                    if token == "<|end|>", !tokenizer.decode(tokenIds: [id], skipSpecialTokens: true).isEmpty {
+                        return nil
+                    }
+                    return id
+                }
+            )
+            return context
         }
 
         /// Get or load model context with caching
@@ -1038,23 +1062,23 @@ import Foundation
             return try await modelCache.context(for: key) {
                 // mlx-swift-lm 3 requires explicit downloader and tokenizer loaders,
                 // macros resolve them to be backed by HubClient, AutoTokenizer.
+                let context: ModelContext
                 if let directory {
-                    return try await loadModel(from: directory, using: #huggingFaceTokenizerLoader())
-                }
-
-                if let hub {
-                    return try await loadModel(
+                    context = try await loadModel(from: directory, using: #huggingFaceTokenizerLoader())
+                } else if let hub {
+                    context = try await loadModel(
                         from: #hubDownloader(hub),
                         using: #huggingFaceTokenizerLoader(),
                         id: modelId
                     )
+                } else {
+                    context = try await loadModel(
+                        from: #hubDownloader(),
+                        using: #huggingFaceTokenizerLoader(),
+                        id: modelId
+                    )
                 }
-
-                return try await loadModel(
-                    from: #hubDownloader(),
-                    using: #huggingFaceTokenizerLoader(),
-                    id: modelId
-                )
+                return Self.addingTurnEndTokens(to: context)
             }
         }
 
@@ -2587,6 +2611,7 @@ import Foundation
         let sampler: MLXLMCommon.LogitSampler
         let tokensExcludedFromRepetitionPenalty: Set<Int>
         let endTokens: Set<Int>
+        let turnEndTokens: Set<Int>
 
         var currentLogits: MLXArray
         let vocabSize: Int
@@ -2613,15 +2638,12 @@ import Foundation
                 throw MLXLanguageModelError.invalidVocabSize
             }
             self.eosToken = eosTokenId
-            if let endTokens {
-                self.endTokens = endTokens
-            } else {
-                self.endTokens = Self.buildEndTokens(
-                    eosTokenId: eosTokenId,
-                    tokenizer: context.tokenizer,
-                    configuration: context.configuration
-                )
-            }
+            self.turnEndTokens = Self.buildEndTokens(
+                eosTokenId: eosTokenId,
+                tokenizer: context.tokenizer,
+                configuration: context.configuration
+            )
+            self.endTokens = endTokens ?? turnEndTokens
 
             self.tokensExcludedFromRepetitionPenalty = Self.buildTokensExcludedFromRepetitionPenalty(
                 tokenizer: context.tokenizer
@@ -2665,7 +2687,8 @@ import Foundation
             tokenizer: any MLXLMCommon.Tokenizer,
             configuration: ModelConfiguration
         ) -> Set<Int> {
-            var tokens: Set<Int> = [eosTokenId]
+            // A chat model can name the token that ends its turns only in its configuration, like Gemma.
+            var tokens = configuration.eosTokenIds.union([eosTokenId])
 
             // If the tokenizer declares an EOS token string, prefer treating its ID as an end token too.
             // Some chat models use a string EOS marker (e.g. "<end_of_turn>") whose ID may differ from eosTokenId.
@@ -2714,7 +2737,7 @@ import Foundation
 
         func tokenText(_ token: Int) -> String? {
             let decoded = tokenizer.decode(tokenIds: [token], skipSpecialTokens: false)
-            return decoded.isEmpty ? nil : decoded
+            return Self.tokenText(decoded: decoded, piece: tokenizer.convertIdToToken(token))
         }
 
         func text(of tokens: [Int], after previous: Int) -> String {

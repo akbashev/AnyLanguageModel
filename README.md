@@ -103,7 +103,7 @@ Add this package to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/huggingface/AnyLanguageModel", from: "1.5.3")
+    .package(url: "https://github.com/huggingface/AnyLanguageModel", from: "1.6.0")
 ]
 ```
 
@@ -134,7 +134,7 @@ To enable specific traits, specify them in your package's dependencies:
 dependencies: [
     .package(
         url: "https://github.com/huggingface/AnyLanguageModel.git",
-        from: "1.5.3",
+        from: "1.6.0",
         traits: ["CoreML", "MLX"] // Enable CoreML and MLX support
     )
 ]
@@ -151,10 +151,10 @@ dependencies: [
 > dependencies: [
 >     .package(
 >         url: "https://github.com/huggingface/AnyLanguageModel.git",
->         from: "1.5.3",
+>         from: "1.6.0",
 >         traits: ["CoreML", "MLX", "Llama"]
 >     ),
->     .package(url: "https://github.com/huggingface/swift-transformers", from: "1.0.0"),           // CoreML
+>     .package(url: "https://github.com/huggingface/swift-transformers", from: "1.3.4"),           // CoreML
 >     .package(url: "https://github.com/ml-explore/mlx-swift-lm", .upToNextMinor(from: "3.33.0")), // MLX
 >     .package(url: "https://github.com/mattt/llama.swift", .upToNextMajor(from: "3.0.0")),        // Llama
 > ]
@@ -206,7 +206,7 @@ let package = Package(
     dependencies: [
         .package(
             url: "https://github.com/huggingface/AnyLanguageModel",
-            from: "0.4.0",
+            from: "1.6.0",
             traits: ["MLX"]
         )
     ],
@@ -1506,7 +1506,7 @@ Runs [Core ML](https://developer.apple.com/documentation/coreml) models
 (requires `CoreML` trait):
 
 ```swift
-let model = CoreMLLanguageModel(url: URL(fileURLWithPath: "path/to/model.mlmodelc"))
+let model = try await CoreMLLanguageModel(url: URL(fileURLWithPath: "path/to/model.mlmodelc"))
 
 let session = LanguageModelSession(model: model)
 let response = try await session.respond {
@@ -1519,7 +1519,7 @@ Enable the trait in Package.swift:
 ```swift
 .package(
     url: "https://github.com/huggingface/AnyLanguageModel.git",
-    from: "1.5.3",
+    from: "1.6.0",
     traits: ["CoreML"]
 )
 ```
@@ -1672,7 +1672,7 @@ Enable the trait in Package.swift:
 ```swift
 .package(
     url: "https://github.com/huggingface/AnyLanguageModel.git",
-    from: "1.5.3",
+    from: "1.6.0",
     traits: ["MLX"]
 )
 ```
@@ -1723,7 +1723,7 @@ Enable the trait in Package.swift:
 ```swift
 .package(
     url: "https://github.com/huggingface/AnyLanguageModel.git",
-    from: "1.5.3",
+    from: "1.6.0",
     traits: ["Llama"]
 )
 ```
@@ -1746,7 +1746,7 @@ options[custom: LlamaLanguageModel.self] = .init(
     frequencyPenalty: 0.1,    // Frequency-based penalty
     presencePenalty: 0.1,     // Presence-based penalty
     mirostat: .v2(tau: 5.0, eta: 0.1),  // Adaptive perplexity control
-    assistantPrefill: "<think></think>"  // Text the response continues from
+    assistantPrefill: "<think>\n\n</think>\n\n"  // Text the response continues from
 )
 
 let response = try await session.respond(
@@ -1754,6 +1754,15 @@ let response = try await session.respond(
     options: options
 )
 ```
+
+The `assistantPrefill` in this example is an empty thought,
+after which a model such as Qwen3 answers without reasoning.
+Write it exactly as the model's chat template does, with its line breaks.
+With other text, the model can still reason.
+For a structured response, you don't need to set it for such a model:
+if its chat template has this text and reads `enable_thinking`,
+the prompt ends with the empty thought unless you set `assistantPrefill` yourself,
+because the model can't write its thought before the JSON.
 
 llama.cpp's Metal backend stops a process with an assertion
 if the process exits while a model has layers on the GPU,
