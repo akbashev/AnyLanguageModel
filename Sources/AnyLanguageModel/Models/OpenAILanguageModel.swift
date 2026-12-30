@@ -59,9 +59,13 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
     /// )
     /// ```
     ///
-    /// - Important: Custom sampling parameters in this type are sent directly to the API
-    ///   and do not override equivalent settings in ``GenerationOptions``. Both values
-    ///   will be included in the request if set; the API determines which takes precedence.
+    /// - Important: The model never sends ``GenerationOptions/sampling`` or its seed to the API.
+    ///   To set nucleus sampling or a seed, use ``topP`` and ``seed`` in this type.
+    ///   The model sends ``GenerationOptions/temperature`` and the options in this type
+    ///   as separate request parameters, so neither overrides the other;
+    ///   a key in ``extraBody`` replaces the request parameter with the same name.
+    ///   The Responses API variant sends only the options that the Responses API takes,
+    ///   so it ignores ``seed``, the penalties, ``stopSequences``, and ``logitBias``.
     public struct CustomGenerationOptions: AnyLanguageModel.CustomGenerationOptions, Codable {
         // MARK: - Sampling Parameters
 
@@ -403,6 +407,7 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
 
     /// How long to wait for a streamed response to start. With URLSession, it's how long to
     /// wait for each part of the response, so it applies while the response streams too.
+    /// With AsyncHTTPClient's shared client, that wait is 180 seconds, or this long if it's longer.
     public let responseStartTimeout: Duration?
 
     private let transport: any HTTPTransport
@@ -581,6 +586,7 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                 host: baseURL.host
             )
             let params = try ChatCompletions.createRequestBody(
+                baseURL: baseURL,
                 model: model,
                 messages: messages,
                 tools: tools,
@@ -603,20 +609,19 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                 throw OpenAILanguageModelError.noResponseGenerated
             }
 
-            if let refusalMessage = choice.message.refusal {
-                let refusalEntry = Transcript.Entry.response(
-                    Transcript.Response(assetIDs: [], segments: [.text(.init(content: refusalMessage))])
-                )
-                throw LanguageModelSession.GenerationError.refusal(
-                    LanguageModelSession.GenerationError.Refusal(transcriptEntries: [refusalEntry]),
-                    LanguageModelSession.GenerationError.Context(
-                        debugDescription: "OpenAI model refused to generate response: \(refusalMessage)"
-                    )
-                )
+            if let refusalMessage = choice.message.refusal, !refusalMessage.isEmpty {
+                throw providerRefusalError(provider: "OpenAI", message: refusalMessage)
             }
 
             let toolCallMessage = choice.message
             let reasoning = toolCallMessage.reasoningEntry(host: baseURL.host)
+            try requireUsableReply(
+                generating: type,
+                provider: "OpenAI",
+                cutOffReason: cutOffReason(choice.finishReason),
+                text: toolCallMessage.content ?? "",
+                hasToolCalls: toolCallMessage.toolCalls?.isEmpty == false
+            )
             if let toolCalls = toolCallMessage.toolCalls, !toolCalls.isEmpty {
                 try session.recordToolRound(toolRounds, completed: entries)
                 if let reasoning {
@@ -628,7 +633,7 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                     )
                 }
                 let (callsEntry, resolution) = try await resolveToolCalls(
-                    toolCalls,
+                    toolCalls.map(\.removingEmptyID),
                     requestContext: requestContext,
                     currentRoundEntries: entries,
                     providerMetadata: assistantContentMetadata(toolCallMessage.content),
@@ -715,7 +720,7 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
         var earlierText = ""
         // The text of the final round, which replay sends as the response.
         var roundText = ""
-        var lastOutput: [JSONValue]?
+        var structuredText: String?
         var inFlightMessages: [OpenAIMessage] = []
 
         let url = baseURL.appendingPathComponent("responses")
@@ -759,6 +764,7 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                 host: baseURL.host
             )
             let params = try Responses.createRequestBody(
+                baseURL: baseURL,
                 model: model,
                 messages: messages,
                 tools: tools,
@@ -776,9 +782,25 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
 
             usage.add(resp.usage?.reportedUsage)
 
+            if let refusalMessage = extractRefusalFromOutput(resp.output) {
+                throw providerRefusalError(provider: "OpenAI", message: refusalMessage)
+            }
+
             let toolCalls = extractToolCallsFromOutput(resp.output)
-            lastOutput = resp.output
-            roundText = resp.outputText ?? extractTextFromOutput(resp.output) ?? ""
+            roundText = extractResponseText(outputText: resp.outputText, output: resp.output) ?? ""
+            if resp.status == "failed" {
+                throw OpenAILanguageModelError.streamFailed(code: resp.error?.code, message: resp.error?.message)
+            }
+            if type != String.self {
+                structuredText = structuredResponseText(outputText: resp.outputText, output: resp.output)
+            }
+            try requireUsableReply(
+                generating: type,
+                provider: "OpenAI",
+                cutOffReason: resp.cutOffReason,
+                text: type == String.self ? roundText : structuredText ?? "",
+                hasToolCalls: !toolCalls.isEmpty
+            )
             if !toolCalls.isEmpty {
                 if let output = resp.output {
                     for msg in output {
@@ -844,8 +866,8 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
             )
         }
 
-        if let jsonString = extractJSONFromOutput(lastOutput) {
-            let generatedContent = try responseSchema.content(json: jsonString)
+        if let structuredText {
+            let generatedContent = try responseSchema.content(json: structuredText)
             let content = try type.init(generatedContent)
             return LanguageModelSession.Response(
                 content: content,
@@ -904,9 +926,9 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
         let stream = AsyncThrowingStream<LanguageModelSession.ResponseStream<Content>.Snapshot, any Error> {
             continuation in
             let task = Task {
+                var state = StreamingResponseState<Content>(wrapperProperty: responseSchema.wrapperProperty)
                 do {
                     var inFlightMessages: [OpenAIMessage] = []
-                    var state = StreamingResponseState<Content>(wrapperProperty: responseSchema.wrapperProperty)
                     let toolRounds = session.toolRoundLimit(for: "OpenAI", options: options)
                     while true {
                         try Task.checkCancellation()
@@ -951,6 +973,7 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                         case .responses:
                             path = "responses"
                             params = try Responses.createRequestBody(
+                                baseURL: baseURL,
                                 model: model,
                                 messages: messages,
                                 tools: tools,
@@ -962,6 +985,7 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                         case .chatCompletions:
                             path = "chat/completions"
                             params = try ChatCompletions.createRequestBody(
+                                baseURL: baseURL,
                                 model: model,
                                 messages: messages,
                                 tools: tools,
@@ -976,6 +1000,7 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                         let url = baseURL.appendingPathComponent(path)
                         let headers: HTTPFields = buildHeaders()
                         var toolCalls: [OpenAIToolCall] = []
+                        var roundCutOffReason: String?
                         var roundReasoning = ChatCompletionsReasoning(host: baseURL.host)
 
                         switch apiVariant {
@@ -986,6 +1011,7 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                                     body: body,
                                     timeout: responseStartTimeout
                                 )
+                            var refusal = ResponsesStreamRefusal()
                             responseEvents: for try await event in events {
                                 switch event {
                                 case .outputTextDelta(let delta):
@@ -994,8 +1020,26 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                                     if let snapshot = state.snapshot(providerMetadata: metadata) {
                                         continuation.yield(snapshot)
                                     }
-                                case .completed(let response):
+                                case .refusalDelta(let delta):
+                                    refusal.appendDelta(delta)
+                                case .refusalDone(let message):
+                                    refusal.appendDone(message)
+                                case .completed(let response, let isIncomplete):
                                     state.usage.merge(response?.usage?.reportedUsage)
+                                    roundCutOffReason = response?.cutOffReason ?? (isIncomplete ? "incomplete" : nil)
+                                    refusal.recordCompletedOutput(response?.output)
+                                    if refusal.message != nil {
+                                        if !state.usage.isEmpty {
+                                            let metadata = responseContentMetadata(
+                                                state.responseText,
+                                                roundText: state.text
+                                            )
+                                            if let snapshot = state.snapshot(providerMetadata: metadata) {
+                                                continuation.yield(snapshot)
+                                            }
+                                        }
+                                        break responseEvents
+                                    }
                                     // The completed response contains full tool arguments and
                                     // the output items required by the next request.
                                     toolCalls = extractToolCallsFromOutput(response?.output)
@@ -1006,19 +1050,32 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                                             )
                                         }
                                     }
+                                    if state.text.isEmpty,
+                                        let completedText = extractResponseText(
+                                            outputText: response?.outputText,
+                                            output: response?.output
+                                        ),
+                                        !completedText.isEmpty
+                                    {
+                                        state.text = completedText
+                                    }
                                     let metadata = responseContentMetadata(state.responseText, roundText: state.text)
                                     if let snapshot = state.snapshot(providerMetadata: metadata) {
                                         continuation.yield(snapshot)
                                     }
                                     break responseEvents
-                                case .failed(let failure):
+                                case .failed(let response):
+                                    state.usage.merge(response?.usage?.reportedUsage)
                                     throw OpenAILanguageModelError.streamFailed(
-                                        code: failure?.code,
-                                        message: failure?.message
+                                        code: response?.error?.code,
+                                        message: response?.error?.message
                                     )
                                 case .ignored:
                                     break
                                 }
+                            }
+                            if let refusalMessage = refusal.message {
+                                throw providerRefusalError(provider: "OpenAI", message: refusalMessage)
                             }
                         case .chatCompletions:
                             let events: AsyncThrowingStream<OpenAIChatCompletionsChunk, any Error> =
@@ -1027,18 +1084,22 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                                     body: body,
                                     timeout: responseStartTimeout
                                 )
-                            var calls: [Int: OpenAIStreamedToolCall] = [:]
+                            // With several completions, each chunk has a delta of one of them.
+                            // Otherwise the index means nothing, and some servers send one besides 0.
+                            let hasSeveralCompletions = (params.objectValue?["n"]?.doubleValue ?? 1) > 1
+                            var calls = OpenAIStreamedToolCalls()
+                            var finishReason: String?
+                            var roundRefusal = ""
                             for try await chunk in events {
                                 state.usage.merge(chunk.usage?.reportedUsage)
-                                let delta = chunk.choices.first?.delta
+                                let choice = chunk.choices.first { !hasSeveralCompletions || ($0.index ?? 0) == 0 }
+                                finishReason = choice?.finishReason ?? finishReason
+                                let delta = choice?.delta
                                 if let piece = delta?.content { state.text += piece }
+                                if let piece = delta?.refusal { roundRefusal += piece }
                                 roundReasoning.add(delta)
-                                for delta in delta?.toolCalls ?? [] {
-                                    var call = calls[delta.index] ?? OpenAIStreamedToolCall()
-                                    if let id = delta.id { call.id = id }
-                                    if let name = delta.function?.name { call.name += name }
-                                    if let arguments = delta.function?.arguments { call.arguments += arguments }
-                                    calls[delta.index] = call
+                                for toolCallDelta in delta?.toolCalls ?? [] {
+                                    calls.append(toolCallDelta)
                                 }
                                 if delta?.content?.isEmpty == false || chunk.usage?.reportedUsage != nil {
                                     let metadata = responseContentMetadata(state.responseText, roundText: state.text)
@@ -1047,8 +1108,25 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                                     }
                                 }
                             }
-                            toolCalls = calls.keys.sorted().compactMap { calls[$0]?.toolCall }
+                            if !roundRefusal.isEmpty {
+                                throw providerRefusalError(provider: "OpenAI", message: roundRefusal)
+                            }
+                            toolCalls = try calls.toolCalls
+                            roundCutOffReason = cutOffReason(finishReason)
+                            // Without its end, the stream may have lost all the arguments of a call.
+                            if finishReason == nil,
+                                toolCalls.contains(where: { $0.function?.arguments?.isEmpty != false })
+                            {
+                                roundCutOffReason = "the stream ended early"
+                            }
                         }
+                        try requireUsableReply(
+                            generating: type,
+                            provider: "OpenAI",
+                            cutOffReason: roundCutOffReason,
+                            text: state.text,
+                            hasToolCalls: !toolCalls.isEmpty
+                        )
 
                         let reasoning = roundReasoning.entry
                         guard !toolCalls.isEmpty else {
@@ -1124,6 +1202,7 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                     }
                     continuation.finish()
                 } catch {
+                    RequestUsageChannel.countBeforeThrowing(state.requests)
                     continuation.finish(throwing: error)
                 }
             }
@@ -1137,6 +1216,7 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
 
 private enum ChatCompletions {
     static func createRequestBody<Content: Generable>(
+        baseURL: URL,
         model: String,
         messages: [OpenAIMessage],
         tools: [OpenAITool]?,
@@ -1148,7 +1228,9 @@ private enum ChatCompletions {
     ) throws -> JSONValue {
         var body: [String: JSONValue] = [
             "model": .string(model),
-            "messages": .array(messages.map { $0.jsonValue(for: .chatCompletions) }),
+            "messages": .array(
+                try messages.map { try $0.readingLocalImages(sentTo: baseURL).jsonValue(for: .chatCompletions) }
+            ),
             "stream": .bool(stream),
         ]
 
@@ -1313,6 +1395,7 @@ private enum ChatCompletions {
 
 private enum Responses {
     static func createRequestBody<Content: Generable>(
+        baseURL: URL,
         model: String,
         messages: [OpenAIMessage],
         tools: [OpenAITool]?,
@@ -1334,7 +1417,7 @@ private enum Responses {
             switch msg.role {
             case .user:
 
-                let userMessage = msg
+                let userMessage = try msg.readingLocalImages(sentTo: baseURL)
                 // Wrap user content into a single top-level message as required by Responses API
                 let contentBlocks: [JSONValue]
                 switch userMessage.content {
@@ -1558,9 +1641,13 @@ private enum Responses {
         let id: String
         let output: [JSONValue]?
         let usage: ResponsesUsage?
-        let error: ResponseError?
+        let error: ResponseStreamFailure?
         let outputText: String?
         let finishReason: String?
+        let status: String?
+        let incompleteDetails: ResponsesIncompleteDetails?
+
+        var cutOffReason: String? { responsesCutOffReason(status: status, details: incompleteDetails) }
 
         private enum CodingKeys: String, CodingKey {
             case id
@@ -1569,13 +1656,9 @@ private enum Responses {
             case outputText = "output_text"
             case finishReason = "finish_reason"
             case error = "error"
+            case status
+            case incompleteDetails = "incomplete_details"
         }
-    }
-
-    /// The `error` object of a response, which is `null` unless the response failed.
-    struct ResponseError: Decodable, Sendable {
-        let code: String?
-        let message: String?
     }
 }
 
@@ -1816,6 +1899,17 @@ private struct OpenAIMessage: Hashable, Codable, Sendable {
     /// Reasoning fields sent back on an assistant message (``ChatCompletionsReasoning``).
     var reasoning: [String: JSONValue] = [:]
 
+    /// This message with the data of its local image files in place of their URLs,
+    /// for a request to `baseURL` that sends the message's images.
+    func readingLocalImages(sentTo baseURL: URL) throws -> OpenAIMessage {
+        guard case .blocks(let blocks) = content else { return self }
+        let readBlocks = try blocks.map { block in
+            guard case .imageURL(let url) = block else { return block }
+            return .imageURL(try LocalImageFile.sendableURL(for: url, provider: "OpenAI", baseURL: baseURL))
+        }
+        return OpenAIMessage(role: role, content: .blocks(readBlocks), reasoning: reasoning)
+    }
+
     /// The message's content as the Responses API's text-only assistant content,
     /// with an `<image>` placeholder for each image, as in tool outputs.
     var responsesAssistantText: String {
@@ -2046,6 +2140,13 @@ private struct OpenAIToolCall: Codable, Sendable {
     let id: String?
     let type: String?
     let function: OpenAIToolFunction?
+
+    /// This call without an empty ID,
+    /// which some Chat Completions servers send instead of omitting the field,
+    /// so the call gets a generated ID.
+    var removingEmptyID: OpenAIToolCall {
+        id?.isEmpty == true ? .init(id: nil, type: type, function: function) : self
+    }
 }
 
 private struct OpenAIToolFunction: Codable, Sendable {
@@ -2055,8 +2156,10 @@ private struct OpenAIToolFunction: Codable, Sendable {
 
 private enum OpenAIResponsesServerEvent: Decodable, Sendable {
     case outputTextDelta(String)
-    case completed(Responses.Response?)
-    case failed(ResponseStreamFailure?)
+    case refusalDelta(String)
+    case refusalDone(String)
+    case completed(Responses.Response?, isIncomplete: Bool)
+    case failed(FailedResponse?)
     case ignored
 
     init(from decoder: any Decoder) throws {
@@ -2065,10 +2168,21 @@ private enum OpenAIResponsesServerEvent: Decodable, Sendable {
         switch type {
         case "response.output_text.delta":
             self = .outputTextDelta(try container.decode(String.self, forKey: .delta))
-        case "response.completed":
-            self = .completed(try container.decodeIfPresent(Responses.Response.self, forKey: .response))
+        case "response.refusal.delta":
+            if let delta = try container.decodeIfPresent(String.self, forKey: .delta) {
+                self = .refusalDelta(delta)
+            } else {
+                self = .ignored
+            }
+        case "response.refusal.done":
+            self = .refusalDone(try container.decodeIfPresent(String.self, forKey: .refusal) ?? "")
+        case "response.completed", "response.incomplete":
+            self = .completed(
+                try container.decodeIfPresent(Responses.Response.self, forKey: .response),
+                isIncomplete: type == "response.incomplete"
+            )
         case "response.failed":
-            self = .failed(ResponseStreamFailure(from: container, forKey: .response))
+            self = .failed(try container.decodeIfPresent(FailedResponse.self, forKey: .response))
         default:
             self = .ignored
         }
@@ -2077,6 +2191,7 @@ private enum OpenAIResponsesServerEvent: Decodable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case type
         case delta
+        case refusal
         case response, usage
         case toolCall = "tool_call"
         case finishReason = "finish_reason"
@@ -2088,22 +2203,26 @@ private struct OpenAIChatCompletionsChunk: Decodable, Sendable {
         struct Delta: Decodable, Sendable {
             let role: String?
             let content: String?
+            let refusal: String?
             let toolCalls: [OpenAIStreamedToolCall.Delta]?
             let reasoning: String?
             let reasoningContent: String?
             let reasoningDetails: JSONValue?
 
             enum CodingKeys: String, CodingKey {
-                case role, content, reasoning
+                case role, content, refusal, reasoning
                 case toolCalls = "tool_calls"
                 case reasoningContent = "reasoning_content"
                 case reasoningDetails = "reasoning_details"
             }
         }
+        /// Which completion the delta belongs to. Some compatible servers leave it out.
+        let index: Int?
         let delta: Delta
         let finishReason: String?
 
         private enum CodingKeys: String, CodingKey {
+            case index
             case delta
             case finishReason = "finish_reason"
         }
@@ -2121,7 +2240,7 @@ private struct OpenAIStreamedToolCall {
             let name: String?
             let arguments: String?
         }
-        let index: Int
+        let index: Int?
         let id: String?
         let function: Function?
     }
@@ -2131,6 +2250,131 @@ private struct OpenAIStreamedToolCall {
 
     var toolCall: OpenAIToolCall {
         .init(id: id, type: "function", function: .init(name: name, arguments: arguments))
+    }
+}
+
+/// Accumulates streamed Chat Completions tool call deltas across OpenAI-compatible servers,
+/// preserving non-empty IDs on continuation deltas, handling omitted indices, and keeping
+/// distinct IDs separate when a server reuses an index,
+/// and distinct indexes separate when a server reuses an ID.
+///
+/// A nameless, indexless delta that first supplies an ID continues
+/// the one open call that has no ID yet.
+/// If more than one such call is open, the delta can't be routed,
+/// and ``toolCalls`` throws instead of returning split fragments.
+private struct OpenAIStreamedToolCalls {
+    private struct Entry {
+        var index: Int?
+        var call: OpenAIStreamedToolCall
+    }
+
+    private var entries: [Entry] = []
+    private var slotByID: [String: Int] = [:]
+    private var activeSlotByIndex: [Int: Int] = [:]
+    private var lastSlot: Int?
+    private var unresolvedID: String?
+
+    mutating func append(_ delta: OpenAIStreamedToolCall.Delta) {
+        let deltaID = delta.id.flatMap { $0.isEmpty ? nil : $0 }
+        let startsNamedCall = delta.function?.name?.isEmpty == false
+        let slot = resolveSlot(index: delta.index, id: deltaID, startsNamedCall: startsNamedCall)
+
+        if let deltaID {
+            entries[slot].call.id = deltaID
+            slotByID[deltaID] = slot
+        }
+        if let name = delta.function?.name {
+            entries[slot].call.name += name
+        }
+        if let arguments = delta.function?.arguments {
+            entries[slot].call.arguments += arguments
+        }
+        if let index = delta.index {
+            entries[slot].index = entries[slot].index ?? index
+            activeSlotByIndex[index] = slot
+        }
+        lastSlot = slot
+    }
+
+    var toolCalls: [OpenAIToolCall] {
+        get throws {
+            if let unresolvedID {
+                throw LanguageModelSession.GenerationError.decodingFailure(
+                    .init(
+                        debugDescription:
+                            "Streamed tool call delta with ID '\(unresolvedID)' has no index or name "
+                            + "and matches more than one open tool call"
+                    )
+                )
+            }
+            return orderedToolCalls
+        }
+    }
+
+    private var orderedToolCalls: [OpenAIToolCall] {
+        if entries.allSatisfy({ $0.index != nil }) {
+            return entries.enumerated()
+                .sorted { lhs, rhs in
+                    let leftIndex = lhs.element.index!
+                    let rightIndex = rhs.element.index!
+                    return leftIndex != rightIndex ? leftIndex < rightIndex : lhs.offset < rhs.offset
+                }
+                .map(\.element.call.toolCall)
+        }
+        return entries.map(\.call.toolCall)
+    }
+
+    private mutating func resolveSlot(index: Int?, id: String?, startsNamedCall: Bool) -> Int {
+        // Calls at different indexes can share an ID, so an index that differs decides.
+        // Some servers send every call at one index, so there the ID decides.
+        if let index {
+            let active = activeSlotByIndex[index]
+            // A name at an index without a call starts one.
+            if let id, active != nil || !startsNamedCall,
+                let existing = entries.lastIndex(where: {
+                    $0.call.id == id && ($0.index == nil || $0.index == index)
+                })
+            {
+                return existing
+            }
+            if let active, id == nil || entries[active].call.id == nil {
+                return active
+            }
+            return createSlot(index: index)
+        }
+        if let id, let existing = slotByID[id] {
+            return existing
+        }
+        if let id {
+            if !startsNamedCall {
+                let candidates = openSlotsWithoutID
+                if candidates.count == 1 {
+                    return candidates[0]
+                }
+                if candidates.count > 1 {
+                    unresolvedID = unresolvedID ?? id
+                }
+            }
+            return createSlot(index: nil)
+        }
+        if let lastSlot {
+            return lastSlot
+        }
+        return createSlot(index: nil)
+    }
+
+    /// Calls without an ID that can still receive deltas:
+    /// the active call for each index, and the most recent call.
+    private var openSlotsWithoutID: [Int] {
+        var slots = Set(activeSlotByIndex.values)
+        if let lastSlot { slots.insert(lastSlot) }
+        return slots.filter { entries[$0].call.id == nil }.sorted()
+    }
+
+    private mutating func createSlot(index: Int?) -> Int {
+        let slot = entries.count
+        entries.append(Entry(index: index, call: OpenAIStreamedToolCall()))
+        return slot
     }
 }
 
@@ -2155,7 +2399,7 @@ private func resolveToolCalls(
     transcriptCalls.reserveCapacity(toolCalls.count)
     for call in toolCalls {
         guard let function = call.function else { continue }
-        let args = try toGeneratedContent(function.arguments)
+        let args = try toolArguments(json: function.arguments, tool: function.name, provider: "OpenAI")
         let callID = call.id ?? UUID().uuidString
         transcriptCalls.append(
             Transcript.ToolCall(
@@ -2222,9 +2466,15 @@ private func convertToolToOpenAIFormat(_ tool: any Tool) -> OpenAITool {
     return OpenAITool(type: "function", function: fn)
 }
 
-private func toGeneratedContent(_ jsonString: String?) throws -> GeneratedContent {
-    guard let jsonString, !jsonString.isEmpty else { return GeneratedContent(properties: [:]) }
-    return try GeneratedContent(json: jsonString)
+/// The finish reason of a Chat Completions reply, if it says that the reply was cut off.
+private func cutOffReason(_ finishReason: String?) -> String? {
+    // Compatible servers have reasons of their own:
+    // DeepSeek sends `insufficient_system_resource` and `aborted`,
+    // Mistral sends `model_length` and `error`, and OpenRouter sends `error`.
+    let cutOffReasons = [
+        "length", "content_filter", "insufficient_system_resource", "aborted", "model_length", "error",
+    ]
+    return finishReason.flatMap { cutOffReasons.contains($0) ? $0 : nil }
 }
 
 private func extractTextFromOutput(_ output: [JSONValue]?) -> String? {
@@ -2252,28 +2502,9 @@ private func extractTextFromOutput(_ output: [JSONValue]?) -> String? {
     return textParts.isEmpty ? nil : textParts.joined()
 }
 
-private func extractJSONFromOutput(_ output: [JSONValue]?) -> String? {
-    guard let output else { return nil }
-
-    for block in output {
-        if case let .object(obj) = block,
-            case let .string(type)? = obj["type"],
-            type == "message",
-            case let .array(contentBlocks)? = obj["content"]
-        {
-            for contentBlock in contentBlocks {
-                if case let .object(contentObj) = contentBlock,
-                    case let .string(contentType)? = contentObj["type"],
-                    contentType == "output_text",
-                    case let .string(jsonString)? = contentObj["text"]
-                {
-                    return jsonString
-                }
-            }
-        }
-    }
-
-    return nil
+private func extractResponseText(outputText: String?, output: [JSONValue]?) -> String? {
+    if let outputText, !outputText.isEmpty { return outputText }
+    return extractTextFromOutput(output)
 }
 
 private func extractToolCallsFromOutput(_ output: [JSONValue]?) -> [OpenAIToolCall] {
@@ -2383,8 +2614,8 @@ public enum OpenAILanguageModelError: LocalizedError {
     /// or the Responses API returned no JSON for structured output.
     case noResponseGenerated
 
-    /// The server sent a `response.failed` event
-    /// while streaming from the Responses API.
+    /// The Responses API sent a `response.failed` event while streaming,
+    /// or a response with the status `failed`.
     ///
     /// - Parameters:
     ///   - code: The error code from the failed response, if the server sent one.

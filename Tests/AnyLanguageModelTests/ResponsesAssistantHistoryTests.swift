@@ -307,6 +307,25 @@ struct ResponsesAssistantHistoryTests {
         #expect(try Self.labels(transport.bodies[2]) == inFlight + ["assistant: Sunny.", "user: Thanks"])
     }
 
+    @Test(arguments: [false, true])
+    func aCallWithAnEmptyCallIDMatchesItsOutput(streaming: Bool) async throws {
+        let transport = FakeTransport(replies: [
+            try Self.toolReply("Checking.", callID: "", streaming: streaming),
+            try Self.textReply("Sunny.", streaming: streaming),
+            try Self.textReply("Bye.", streaming: streaming),
+        ])
+        let session = LanguageModelSession(model: Builder.openAI.makeModel(transport), tools: [WeatherTool()])
+        _ = try await Self.ask(session, "Weather?", streaming: streaming)
+        _ = try await Self.ask(session, "Thanks", streaming: streaming)
+
+        for body in transport.bodies[1 ... 2] {
+            let labels = try Self.labels(body)
+            let call = try #require(labels.first { $0.hasPrefix("call: ") })
+            let output = try #require(labels.first { $0.hasPrefix("output: ") })
+            #expect(call.dropFirst("call: ".count) == output.dropFirst("output: ".count))
+        }
+    }
+
     @Test(arguments: Builder.allCases, [false, true])
     func aPendingMessageBetweenRoundsKeepsEachRoundsTextAfterSaving(builder: Builder, streaming: Bool) async throws {
         let transport = FakeTransport(replies: [
@@ -1169,6 +1188,8 @@ struct ResponsesAssistantHistoryTests {
     private final class CancelledRoundTransport: HTTPTransport {
         private let fake: FakeTransport
         private let requests = Locked(0)
+        /// Sent when the request that waits for cancellation arrives.
+        let isWaiting = Signal()
 
         init(_ fake: FakeTransport) { self.fake = fake }
 
@@ -1183,6 +1204,7 @@ struct ResponsesAssistantHistoryTests {
                 return $0
             }
             if count == 2 {
+                isWaiting.send()
                 try await Task.sleep(for: .seconds(3600))
                 throw CancellationError()
             }
@@ -1219,15 +1241,17 @@ struct ResponsesAssistantHistoryTests {
         let session = LanguageModelSession(model: model, tools: [WeatherTool()])
         session.transcriptErrorHandlingPolicy = .preserveTranscript
         let stream = session.streamResponse(to: "Weather?")
-        // Cancels once the session has the first round's outputs, before the second round ends.
+        // Cancels once the session has the first round's outputs and the second round's request is sent.
+        // A cancellation before that request would leave the wait to the next turn's request.
         let turn = Task {
             for try await snapshot in stream
             where snapshot.transcriptEntries.contains(where: { if case .toolOutput = $0 { true } else { false } }) {
+                await transport.isWaiting.wait()
                 withUnsafeCurrentTask { $0?.cancel() }
             }
         }
         _ = await turn.result
-        while session.isResponding { try await Task.sleep(for: .milliseconds(1)) }
+        try await waitUntil { !session.isResponding }
 
         _ = try await session.streamResponse(to: "Thanks").collect()
 

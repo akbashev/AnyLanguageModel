@@ -25,6 +25,7 @@ struct MockTokenBackend: TokenBackend {
     var tokenToText: [Int: String]
     var textToTokens: [String: [Int]]
     var specialTokens: Set<Int>
+    var byteTokens: Set<Int> = []
     var endTokens: Set<Int>
     var eosToken: Int
     var vocabSize: Int
@@ -32,6 +33,8 @@ struct MockTokenBackend: TokenBackend {
     let totalTokenBudget: Int
     var capture: MockTokenCapture
     var samplingQueue: [Int]
+    /// Decodes tokens together. When it's nil, the text of tokens is the text of each one, joined.
+    var decodeTogether: (([Int]) -> String)?
 
     init(
         tokenToText: [Int: String],
@@ -69,10 +72,17 @@ struct MockTokenBackend: TokenBackend {
         return tokenToText[token]
     }
 
+    func text(of tokens: [Int], after previous: Int) -> String {
+        guard let decodeTogether else { return tokens.map { tokenToText[$0] ?? "" }.joined() }
+        return text(of: tokens, after: previous, decode: decodeTogether)
+    }
+
     func isSpecialToken(_ token: Int) -> Bool {
         capture.specialTokenCalls += 1
         return specialTokens.contains(token)
     }
+
+    func isByteToken(_ token: Int) -> Bool { byteTokens.contains(token) }
 
     mutating func decode(_ token: Int) async throws {
         capture.record(token: token)

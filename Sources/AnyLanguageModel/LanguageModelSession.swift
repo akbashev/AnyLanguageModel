@@ -68,6 +68,13 @@ public final class LanguageModelSession: @unchecked Sendable {
     @ObservationIgnored private let responseRelays = Locked<[UUID: Task<Void, Never>]>([:])
     @ObservationIgnored private let lastResponseModel = Locked<(any LanguageModel)?>(nil)
 
+    #if MLX
+        /// The web images in the session's last MLX prompt, by address.
+        ///
+        /// Each turn and each tool round builds the whole prompt again.
+        @ObservationIgnored let webImages = Locked<[URL: Data]>([:])
+    #endif
+
     /// Waits for transcript cleanup of all streaming relays registered when this call begins.
     ///
     /// Relays started later are excluded.
@@ -143,10 +150,18 @@ public final class LanguageModelSession: @unchecked Sendable {
     /// Set this property to intercept tool calls, provide custom output,
     /// or stop after tool calls are generated.
     ///
+    /// If you set it during a response,
+    /// a round of tool calls that has started keeps the delegate that it started with.
+    ///
     /// - Note: This property is exclusive to AnyLanguageModel
     ///   and using it means your code is no longer drop-in compatible
     ///   with the Foundation Models framework.
-    @ObservationIgnored public var toolExecutionDelegate: (any ToolExecutionDelegate)?
+    public var toolExecutionDelegate: (any ToolExecutionDelegate)? {
+        get { currentToolExecutionDelegate.withLock { $0 } }
+        set { currentToolExecutionDelegate.withLock { $0 = newValue } }
+    }
+
+    private let currentToolExecutionDelegate = Locked<(any ToolExecutionDelegate)?>(nil)
 
     /// The transcript, instructions, and tools for one model request.
     ///
@@ -173,7 +188,11 @@ public final class LanguageModelSession: @unchecked Sendable {
 
         func toolsForExecution(in session: LanguageModelSession, offeredTools: [any Tool]? = nil) -> [any Tool] {
             (offeredTools ?? tools).map {
-                $0.bindingSessionProperties(session.properties, history: canonicalTranscript)
+                $0.bindingSessionProperties(
+                    session.properties,
+                    history: canonicalTranscript,
+                    protecting: pendingEntryKeys
+                )
             }
         }
 
@@ -586,10 +605,10 @@ public final class LanguageModelSession: @unchecked Sendable {
 
             // Dynamic instructions are request-only. Their body can observe
             // session properties and canonical history, but cannot rewrite history.
-            let history = properties.historyBinding(canonical, isWritable: false)
+            let history = properties.historyBinding(canonical, isWritable: false, protecting: protectedEntryKeys)
             let resolved = dynamicInstructionsLock.withLock {
                 SessionPropertyBinding.$values.withValue(properties) {
-                    SessionPropertyBinding.$history.withValue(history) {
+                    SessionPropertyBinding.withHistory(history) {
                         dynamicInstructions.resolveForRequest()
                     }
                 }
@@ -626,7 +645,7 @@ public final class LanguageModelSession: @unchecked Sendable {
         // so they run under the same lock.
         let (resolved, projected) = dynamicProfileLock.withLock {
             let resolved = SessionPropertyBinding.$values.withValue(properties) {
-                SessionPropertyBinding.$history.withValue(history) {
+                SessionPropertyBinding.withHistory(history) {
                     dynamicProfile.resolveForRequest()
                 }
             }
@@ -704,7 +723,7 @@ public final class LanguageModelSession: @unchecked Sendable {
         for transform in transforms {
             let transformHistory = binding(canonical)
             projected = SessionPropertyBinding.$values.withValue(properties) {
-                SessionPropertyBinding.$history.withValue(transformHistory) {
+                SessionPropertyBinding.withHistory(transformHistory) {
                     transform(projected)
                 }
             }
@@ -719,16 +738,23 @@ public final class LanguageModelSession: @unchecked Sendable {
     /// The profile body doesn't run again; its history transforms do,
     /// and their history edits persist like a lifecycle action's edits.
     /// If the session history changed since the request's snapshot,
+    /// or a late write changed it after the transforms' entries were read,
     /// this throws ``DynamicProfileError/historyMutationWhileResolving``
     /// without keeping the transforms' edits.
     /// Returns `context` unchanged when no lifecycle action edited the history.
     nonisolated private func applyingLifecycleHistoryEdits(to context: RequestContext) throws -> RequestContext {
+        // The transforms can wait for the lock, so read the entries and their version together before that.
+        let (history, version) = context.historyVersion.withLock { version in
+            (context.callbackHistory.withLock { $0 }, version)
+        }
         guard let profile = context.profile,
-            let edited = context.callbackHistory.withLock({ $0 }),
+            let edited = history,
             edited != context.canonicalTranscript
         else {
             return context
         }
+        // Only the transforms' own edits move this version.
+        let snapshotVersion = Locked(version)
         var bindings: [SessionHistoryBinding] = []
         let (canonical, projected) = dynamicProfileLock.withLock {
             applyingHistoryTransforms(profile.historyTransforms, to: edited) { entries in
@@ -737,6 +763,7 @@ public final class LanguageModelSession: @unchecked Sendable {
                     isWritable: true,
                     protecting: context.pendingEntryKeys,
                     persistingAt: context.historyVersion,
+                    readAt: snapshotVersion,
                     onChange: { updated in context.callbackHistory.withLock { $0 = updated } }
                 )
                 bindings.append(binding)
@@ -788,13 +815,7 @@ public final class LanguageModelSession: @unchecked Sendable {
     /// the text of the base instructions from the session's initial history.
     nonisolated private func profileRequestInstructions(_ instructions: Instructions?) -> Instructions? {
         if let instructions { return instructions }
-        guard let profileBaseInstructions else { return nil }
-        let text = profileBaseInstructions.segments.compactMap { segment -> String? in
-            if case .text(let text) = segment { return text.content }
-            return nil
-        }
-        guard !text.isEmpty else { return nil }
-        return Instructions(content: text.joined(separator: "\n"))
+        return profileBaseInstructions.flatMap(Self.instructions(from:))
     }
 
     /// Records the instructions entry for the profile that `context` resolved
@@ -819,7 +840,7 @@ public final class LanguageModelSession: @unchecked Sendable {
         let history = properties.historyBinding(Array(transcript), isWritable: true)
         let resolved = dynamicProfileLock.withLock {
             SessionPropertyBinding.$values.withValue(properties) {
-                SessionPropertyBinding.$history.withValue(history) {
+                SessionPropertyBinding.withHistory(history) {
                     dynamicProfile.resolveForRequest()
                 }
             }
@@ -833,7 +854,11 @@ public final class LanguageModelSession: @unchecked Sendable {
             if case .instructions(let instructions)? = locked.transcript.first { return instructions }
             return nil
         }
-        guard current != entry else { return }
+        // Tool definitions are equal even when their parameters differ.
+        guard
+            current != entry
+                || current?.toolDefinitions.map(\.parameters) != entry?.toolDefinitions.map(\.parameters)
+        else { return }
         withTranscriptMutation {
             state.withLock { $0.setLeadingInstructions(entry) }
         }
@@ -909,14 +934,14 @@ public final class LanguageModelSession: @unchecked Sendable {
     ) async throws {
         guard let profile = requestContext.profile else { return }
         try await profileLifecycle.actionSerializer.run {
-            let binding = callbackHistoryBinding(
-                requestContext: requestContext,
-                currentRoundEntries: currentRoundEntries
-            )
             for entry in entries {
                 switch entry {
                 case .reasoning(let reasoning):
                     guard requestContext.callbackState.reserve(entry.id) else { continue }
+                    let binding = callbackHistoryBinding(
+                        requestContext: requestContext,
+                        currentRoundEntries: currentRoundEntries
+                    )
                     do {
                         try await withSessionProperties(history: binding) {
                             for action in profile.onReasoning { try await action(reasoning) }
@@ -928,6 +953,10 @@ public final class LanguageModelSession: @unchecked Sendable {
                     }
                 case .response(let response):
                     guard requestContext.callbackState.reserve(entry.id) else { continue }
+                    let binding = callbackHistoryBinding(
+                        requestContext: requestContext,
+                        currentRoundEntries: currentRoundEntries
+                    )
                     do {
                         try await withSessionProperties(history: binding) {
                             for action in profile.onResponse { try await action(response) }
@@ -1004,7 +1033,7 @@ public final class LanguageModelSession: @unchecked Sendable {
             isWritable: true,
             protecting: history.protectedEntryKeys,
             persistingAt: requestContext.historyVersion,
-            readAt: version,
+            readAt: Locked(version),
             onChange: { updated in requestContext.callbackHistory.withLock { $0 = updated } }
         )
     }
@@ -1022,7 +1051,7 @@ public final class LanguageModelSession: @unchecked Sendable {
         operation: @Sendable () async throws -> Result
     ) async rethrows -> Result {
         return try await SessionPropertyBinding.$values.withValue(properties) {
-            try await SessionPropertyBinding.$history.withValue(history) {
+            try await SessionPropertyBinding.withHistory(history) {
                 try await operation()
             }
         }
@@ -1234,15 +1263,15 @@ public final class LanguageModelSession: @unchecked Sendable {
 
         let state = Locked(State(finalTranscript))
         self.state = state
-        let setHistory: @Sendable ([Transcript.Entry]) -> Void = { history in
-            let history = history.filter { entry in
-                if case .instructions = entry { return false }
-                return true
-            }
+        let setHistory: @Sendable (@Sendable ([Transcript.Entry]) -> [Transcript.Entry]) -> Void = { update in
             state.withLock { locked in
                 let instructions = locked.transcript.prefix {
                     if case .instructions = $0 { return true }
                     return false
+                }
+                let history = update(Array(locked.transcript.dropFirst(instructions.count))).filter { entry in
+                    if case .instructions = entry { return false }
+                    return true
                 }
                 locked.transcript = Transcript(entries: Array(instructions) + history)
             }
@@ -1256,7 +1285,9 @@ public final class LanguageModelSession: @unchecked Sendable {
                 locked.replaceHistory(with: history, ifVersion: version) ? locked.historyVersion : nil
             }
         }
-        let observedHistorySetter = Locked<(@Sendable ([Transcript.Entry]) -> Void)?>(nil)
+        let observedHistorySetter = Locked<
+            (@Sendable (@Sendable ([Transcript.Entry]) -> [Transcript.Entry]) -> Void)?
+        >(nil)
         let observedHistoryReplacer = Locked<(@Sendable ([Transcript.Entry], UInt64) -> UInt64?)?>(nil)
         self.properties = SessionPropertyValues(
             historyGetter: {
@@ -1267,11 +1298,11 @@ public final class LanguageModelSession: @unchecked Sendable {
                     }
                 }
             },
-            historySetter: { history in
+            historySetter: { update in
                 if let setter = observedHistorySetter.withLock({ $0 }) {
-                    setter(history)
+                    setter(update)
                 } else {
-                    setHistory(history)
+                    setHistory(update)
                 }
             },
             historyReplacer: { history, version in
@@ -1290,26 +1321,32 @@ public final class LanguageModelSession: @unchecked Sendable {
             }
         }
         observedHistorySetter.withLock { setter in
-            setter = { [weak self] history in
+            setter = { [weak self] update in
                 guard let self else {
-                    setHistory(history)
+                    setHistory(update)
                     return
                 }
                 self.withMutation(keyPath: \.transcript) {
-                    setHistory(history)
+                    setHistory(update)
                 }
             }
         }
     }
 
     private static func instructions(from transcript: Transcript) -> Instructions? {
-        guard case .instructions(let instructions)? = transcript.first else { return nil }
-        guard instructions.segments.count == 1,
-            case .text(let text) = instructions.segments[0]
-        else {
+        guard case .instructions(let entry)? = transcript.first else { return nil }
+        return instructions(from: entry)
+    }
+
+    /// The text of an instructions entry, with each text segment on its own line,
+    /// or `nil` if it has none.
+    private static func instructions(from entry: Transcript.Instructions) -> Instructions? {
+        let text = entry.segments.compactMap { segment -> String? in
+            if case .text(let text) = segment { return text.content }
             return nil
         }
-        return Instructions(content: text.content)
+        guard !text.isEmpty else { return nil }
+        return Instructions(content: text.joined(separator: "\n"))
     }
 
     public func prewarm(promptPrefix: Prompt? = nil) {
@@ -2829,7 +2866,19 @@ extension LanguageModelSession {
         case concurrentRequests(Context)
         case refusal(Refusal, Context)
 
-        public var errorDescription: String? { nil }
+        /// The `debugDescription` of the error's context, which says what the provider or model reported.
+        ///
+        /// Foundation Models returns a fixed text for each case instead,
+        /// and gives the `debugDescription` only when you print the error.
+        public var errorDescription: String? {
+            switch self {
+            case .exceededContextWindowSize(let context), .assetsUnavailable(let context),
+                .guardrailViolation(let context), .unsupportedGuide(let context),
+                .unsupportedLanguageOrLocale(let context), .decodingFailure(let context),
+                .rateLimited(let context), .concurrentRequests(let context), .refusal(_, let context):
+                return context.debugDescription
+            }
+        }
         public var recoverySuggestion: String? { nil }
         public var failureReason: String? { nil }
     }

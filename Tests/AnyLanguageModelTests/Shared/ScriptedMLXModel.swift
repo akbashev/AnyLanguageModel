@@ -3,6 +3,7 @@
     import MLX
     import MLXLMCommon
     import MLXNN
+    import MLXVLM
 
     @testable import AnyLanguageModel
 
@@ -17,21 +18,39 @@
 
         private let lock = NSLock()
         private var _prompts: [[Int]] = []
+        private var _templateVariables: [[String: any Sendable]] = []
+        private var _imageCounts: [Int] = []
         private var _passes: [Pass] = []
+        private var _evaluationCount = 0
 
         /// The full prompt of each pass, one token for each UTF-8 byte.
         var prompts: [[Int]] { lock.withLock { _prompts } }
+        /// The additional variables that the chat template got for each pass.
+        var templateVariables: [[String: any Sendable]] { lock.withLock { _templateVariables } }
+        /// The number of images in the prompt of each pass.
+        var imageCounts: [Int] { lock.withLock { _imageCounts } }
         var passes: [Pass] { lock.withLock { _passes } }
+
+        /// The number of times the model ran, for a prompt or for one token.
+        var evaluationCount: Int { lock.withLock { _evaluationCount } }
 
         /// The full prompt of each pass, as text.
         var promptTexts: [String] { prompts.map(scriptedText) }
 
-        func record(prompt: [Int]) {
-            lock.withLock { _prompts.append(prompt) }
+        func record(prompt: [Int], templateVariables: [String: any Sendable], imageCount: Int) {
+            lock.withLock {
+                _prompts.append(prompt)
+                _templateVariables.append(templateVariables)
+                _imageCounts.append(imageCount)
+            }
         }
 
         func record(_ pass: Pass) {
             lock.withLock { _passes.append(pass) }
+        }
+
+        func recordEvaluation() {
+            lock.withLock { _evaluationCount += 1 }
         }
     }
 
@@ -41,18 +60,38 @@
     /// The tokens that came before the pause reach the response.
     final class ScriptedMLXPause: Sendable {
         private let semaphore = DispatchSemaphore(value: 0)
-        private let (reached, reachedContinuation) = AsyncStream<Void>.makeStream()
+        /// Whether the model paused, or the request ended first.
+        private let (reached, reachedContinuation) = AsyncStream<Bool>.makeStream()
+
+        struct RequestEndedError: Error {
+            let result: String
+        }
 
         /// Waits until the model pauses.
+        ///
+        /// Pass the request if the test has it, so that the test can't wait forever.
         func waitUntilReached() async {
             for await _ in reached { break }
+        }
+
+        /// Waits until the model pauses, and throws if the request ends before that.
+        func waitUntilReached(by request: Task<Void, any Error>) async throws {
+            let watcher = Task { [reachedContinuation] in
+                _ = await request.result
+                reachedContinuation.yield(false)
+            }
+            defer { watcher.cancel() }
+            for await isPaused in reached {
+                guard isPaused else { throw RequestEndedError(result: "\(await request.result)") }
+                return
+            }
         }
 
         /// Lets the model go on.
         func resume() { semaphore.signal() }
 
         fileprivate func pause() {
-            reachedContinuation.yield()
+            reachedContinuation.yield(true)
             semaphore.wait()
         }
     }
@@ -70,6 +109,8 @@
     ///   - replacing: When set, the scripted model takes the place of the one that this model runs.
     ///     A request that already runs keeps its own.
     ///   - pause: When set, stops the model in its first pass.
+    ///   - prefillPause: When set, stops the model before its first pass evaluates the prompt.
+    ///   - seesImages: Whether the scripted model is a vision model, whose template loads each image.
     ///   - onDeinit: Runs when nothing uses the scripted model any longer.
     func makeScriptedMLXModel(
         outputs: [String],
@@ -78,6 +119,8 @@
         rewindLimit: Int? = nil,
         replacing replaced: MLXLanguageModel? = nil,
         pause: ScriptedMLXPause? = nil,
+        prefillPause: ScriptedMLXPause? = nil,
+        seesImages: Bool = false,
         onDeinit: @escaping @Sendable () -> Void = {}
     ) -> (model: MLXLanguageModel, log: ScriptedMLXLog) {
         let log = ScriptedMLXLog()
@@ -88,17 +131,18 @@
                 toolCallFormat: .json,
                 reasoningConfig: reasoning
             ),
-            model: ScriptedModel(
+            model: (seesImages ? ScriptedVisionModel.self : ScriptedModel.self).init(
                 outputs: outputs.map { scriptedTokens($0) + [ScriptedTokenizer.endOfTurn] },
                 rewindLimit: rewindLimit,
                 log: log,
                 pause: pause,
+                prefillPause: prefillPause,
                 onDeinit: onDeinit
             ),
-            processor: ScriptedTemplate(generationPrompt: generationPrompt, log: log),
+            processor: ScriptedTemplate(generationPrompt: generationPrompt, seesImages: seesImages, log: log),
             tokenizer: ScriptedTokenizer()
         )
-        let model = replaced ?? MLXLanguageModel(modelId: "scripted-\(UUID().uuidString)")
+        let model = replaced ?? MLXLanguageModel(modelId: "scripted-\(UUID().uuidString)", memoryManager: .shared)
         model.insertIntoCache(context)
         return (model, log)
     }
@@ -111,9 +155,11 @@
 
     private struct ScriptedTemplate: UserInputProcessor {
         let generationPrompt: String
+        let seesImages: Bool
         let log: ScriptedMLXLog
 
         func prepare(input: UserInput) throws -> LMInput {
+            if seesImages { for image in input.images { _ = try image.asCIImage() } }
             var tokens: [Int] = []
             for message in DefaultMessageGenerator().generate(from: input) {
                 let role = message["role"] as? String ?? ""
@@ -128,7 +174,11 @@
                 tokens += scriptedTokens("\n")
             }
             tokens += scriptedTokens(generationPrompt)
-            log.record(prompt: tokens)
+            log.record(
+                prompt: tokens,
+                templateVariables: input.additionalContext ?? [:],
+                imageCount: input.images.count
+            )
             return LMInput(tokens: MLXArray(tokens.map(Int32.init)))
         }
     }
@@ -136,10 +186,11 @@
     /// One token for each UTF-8 byte.
     private struct ScriptedTokenizer: MLXLMCommon.Tokenizer {
         static let endOfTurn = 256
+        static let endOfTurnText = "<end>"
         static let vocabularySize = 258
 
         var bosToken: String? { nil }
-        var eosToken: String? { nil }
+        var eosToken: String? { Self.endOfTurnText }
         var unknownToken: String? { nil }
         var eosTokenId: Int? { Self.endOfTurn }
 
@@ -147,7 +198,8 @@
         func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String { scriptedText(tokenIds) }
 
         func convertTokenToId(_ token: String) -> Int? {
-            token.utf8.count == 1 ? token.utf8.first.map(Int.init) : nil
+            if token == Self.endOfTurnText { return Self.endOfTurn }
+            return token.utf8.count == 1 ? token.utf8.first.map(Int.init) : nil
         }
 
         func convertIdToToken(_ id: Int) -> String? {
@@ -164,26 +216,29 @@
     }
 
     /// Writes one scripted output for each generation pass.
-    private final class ScriptedModel: Module, MLXLMCommon.LanguageModel {
+    private class ScriptedModel: Module, MLXLMCommon.LanguageModel {
         let outputs: [[Int]]
         let rewindLimit: Int?
         let log: ScriptedMLXLog
         let pause: ScriptedMLXPause?
+        let prefillPause: ScriptedMLXPause?
         let onDeinit: @Sendable () -> Void
         private var pass = -1
         private var index = 0
 
-        init(
+        required init(
             outputs: [[Int]],
             rewindLimit: Int?,
             log: ScriptedMLXLog,
             pause: ScriptedMLXPause?,
+            prefillPause: ScriptedMLXPause?,
             onDeinit: @escaping @Sendable () -> Void
         ) {
             self.outputs = outputs
             self.rewindLimit = rewindLimit
             self.log = log
             self.pause = pause
+            self.prefillPause = prefillPause
             self.onDeinit = onDeinit
             super.init()
         }
@@ -206,12 +261,14 @@
             )
             pass += 1
             index = 0
+            if pass == 0 { prefillPause?.pause() }
             return .tokens(input.text)
         }
 
         func callAsFunction(_ inputs: MLXArray, cache: [any KVCache]?) -> MLXArray {
             // The first tokens are evaluated before the response's stream starts.
             if pass == 0, index == 4 { pause?.pause() }
+            log.recordEvaluation()
             let length = inputs.size
             for layer in cache ?? [] {
                 if let convolution = layer as? RewindableConvolutionCache {
@@ -230,5 +287,9 @@
             for position in 0 ..< length { logits[position * vocabularySize + token] = 100 }
             return MLXArray(logits, [1, length, vocabularySize])
         }
+    }
+
+    private final class ScriptedVisionModel: ScriptedModel, VLMModel {
+        var loraLayers: [Module] { [] }
     }
 #endif  // MLX

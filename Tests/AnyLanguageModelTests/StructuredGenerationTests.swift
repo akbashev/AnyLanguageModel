@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 
 @testable import AnyLanguageModel
@@ -62,7 +63,8 @@ struct StructuredGenerationTests {
         return (tokenToText, textToTokens)
     }
 
-    @Test func numberOutOfRangeThrows() async throws {
+    /// The model can end `1` but not write `11`.
+    @Test func integerStaysWithinItsRange() async throws {
         let maps = baseTokenMaps()
         let numberNode = GenerationSchema.NumberNode.integer(
             description: nil,
@@ -72,25 +74,21 @@ struct StructuredGenerationTests {
         let eosToken = 50
         let rightBraceToken = 2
         let oneToken = 6
-        let backend = MockTokenBackend(
+        var backend = MockTokenBackend(
             tokenToText: maps.tokenToText,
             textToTokens: maps.textToTokens,
             eosToken: eosToken,
             endTokens: [eosToken],
             maximumTokens: 8,
-            samplingQueue: [oneToken, oneToken, rightBraceToken]
+            samplingQueue: [oneToken, rightBraceToken]
         )
 
         var generator = try ConstrainedJSONGenerator(backend: backend, schema: schema)
-        do {
-            _ = try await generator.generate()
-            Issue.record("Expected number out-of-range error.")
-        } catch let error as ConstrainedGenerationError {
-            guard case .numberOutOfRange = error else {
-                Issue.record("Unexpected error: \(error).")
-                return
-            }
-        }
+        #expect(try await generator.generate() == "1")
+
+        backend.samplingQueue = [oneToken, oneToken]
+        generator = try ConstrainedJSONGenerator(backend: backend, schema: schema)
+        await #expect(throws: ConstrainedGenerationError.self) { try await generator.generate() }
     }
 
     @Test func patternMismatchThrows() async throws {
@@ -175,27 +173,111 @@ struct StructuredGenerationTests {
         #expect(backend.capture.decodedText == #""ab"#)
     }
 
-    @Test func prefixEnumSelectsLongerCandidateDeterministically() async throws {
+    /// The tokens of "a" start the tokens of "ab". After "a", the closing quote (0) selects "a".
+    @Test(arguments: [
+        ([8, 0], #""a""#, 3),
+        ([8, 9], #""ab""#, 4),
+        ([10], #""x""#, 3),
+    ])
+    func modelChoosesAmongChoicesThatStartAlike(sampling: [Int], expected: String, tokenCount: Int) async throws {
         let maps = baseTokenMaps()
-        let stringNode = GenerationSchema.StringNode(
-            description: nil,
-            pattern: nil,
-            enumChoices: ["a", "ab"]
-        )
-        let schema = GenerationSchema.primitive(String.self, node: .string(stringNode))
-        let eosToken = 50
         let backend = MockTokenBackend(
             tokenToText: maps.tokenToText,
             textToTokens: maps.textToTokens,
-            eosToken: eosToken,
-            endTokens: [eosToken],
-            maximumTokens: 4
+            eosToken: 50,
+            endTokens: [50],
+            maximumTokens: 8,
+            samplingQueue: sampling
         )
-
+        let schema = GenerationSchema.primitive(
+            String.self,
+            node: .string(.init(description: nil, pattern: nil, enumChoices: ["a", "ab", "x"]))
+        )
         var generator = try ConstrainedJSONGenerator(backend: backend, schema: schema)
+        #expect(try await generator.generate() == expected)
+        #expect(generator.generatedTokenCount == tokenCount)
+    }
+
+    @Test(arguments: [([0], #""""#), ([8], #""a""#)])
+    func modelChoosesBetweenEmptyAndOtherChoices(sampling: [Int], expected: String) async throws {
+        let maps = baseTokenMaps()
+        let backend = MockTokenBackend(
+            tokenToText: maps.tokenToText,
+            textToTokens: maps.textToTokens,
+            eosToken: 50,
+            endTokens: [50],
+            maximumTokens: 8,
+            samplingQueue: sampling
+        )
+        let schema = GenerationSchema.primitive(
+            String.self,
+            node: .string(.init(description: nil, pattern: nil, enumChoices: ["", "a"]))
+        )
+        var generator = try ConstrainedJSONGenerator(backend: backend, schema: schema)
+        #expect(try await generator.generate() == expected)
+    }
+
+    /// - Parameters:
+    ///   - choice: A choice that JSON must escape.
+    ///   - json: The JSON text of the choice, which is one token here.
+    @Test(arguments: [
+        ("5\" pipe", #"5\" pipe"#),
+        (#"C:\new"#, #"C:\\new"#),
+        ("one\ntwo", #"one\ntwo"#),
+        ("a/b", "a/b"),
+    ])
+    func stringChoicesAreEscaped(choice: String, json: String) async throws {
+        var maps = baseTokenMaps()
+        maps.tokenToText[20] = json
+        maps.textToTokens[json] = [20]
+        maps.textToTokens[choice] = [20]
+        for pattern in [nil, "^\(NSRegularExpression.escapedPattern(for: choice))$"] {
+            let backend = MockTokenBackend(
+                tokenToText: maps.tokenToText,
+                textToTokens: maps.textToTokens,
+                eosToken: 50,
+                endTokens: [50],
+                maximumTokens: 8,
+                samplingQueue: [20]
+            )
+            let schema = GenerationSchema.primitive(
+                String.self,
+                node: .string(.init(description: nil, pattern: pattern, enumChoices: [choice, "x"]))
+            )
+            var generator = try ConstrainedJSONGenerator(backend: backend, schema: schema)
+            let result = try await generator.generate()
+            #expect(result == "\"\(json)\"")
+            #expect(try String(GeneratedContent(json: result)) == choice)
+        }
+    }
+
+    @Test(arguments: ["5\" pipe", #"C:\new"#, "one\ntwo", "a/b"])
+    func propertyNamesAreEscaped(name: String) async throws {
+        let choice = GenerationSchema.Node.string(.init(enumChoices: ["x"]))
+        let root = GenerationSchema.Node.object(
+            .init(description: nil, properties: [name: choice, "z": choice], required: [name, "z"])
+        )
+        let escapedName = try GenerationSchema.escapedForJSON(name)
+        // Each character is a token, and the budget has room for the required structure only.
+        let json = #"{"\#(escapedName)":"x","z":"x"}"#
+        let texts = Array(Set(json + "]")).map(String.init).sorted()
+        var backend = MockTokenBackend(
+            tokenToText: Dictionary(uniqueKeysWithValues: texts.enumerated().map { ($0.offset, $0.element) }),
+            eosToken: 50,
+            endTokens: [],
+            maximumTokens: json.count
+        )
+        func tokens(_ text: String) -> [Int] { text.compactMap { texts.firstIndex(of: String($0)) } }
+        for text in [escapedName, "z"].flatMap({ [#""\#($0)":"#, #","\#($0)":"#] }) {
+            backend.textToTokens[text] = tokens(text)
+        }
+        // The model writes the names. The generator writes the braces and the values' quotation marks.
+        backend.samplingQueue = tokens(#""\#(escapedName)":x,"z":x"#)
+        var generator = try ConstrainedJSONGenerator(backend: backend, schema: GenerationSchema(root: root, defs: [:]))
         let result = try await generator.generate()
-        #expect(result == "\"ab\"")
-        #expect(generator.generatedTokenCount == 4)
+        #expect(result == json)
+        #expect(backend.capture.decodedText == json)
+        #expect(try JSONDecoder().decode([String: String].self, from: Data(result.utf8)) == [name: "x", "z": "x"])
     }
 
     @Test func eosStopsGenerationAndReturnsPartialOutput() async throws {
@@ -304,7 +386,8 @@ struct StructuredGenerationTests {
         #expect(result == "-1")
     }
 
-    @Test func decimalOutOfRangeThrows() async throws {
+    /// The model can end `1` but not write `2`.
+    @Test func decimalStaysWithinItsRange() async throws {
         let maps = baseTokenMaps()
         let numberNode = GenerationSchema.NumberNode.floatingPoint(
             description: nil,
@@ -312,27 +395,24 @@ struct StructuredGenerationTests {
         )
         let schema = GenerationSchema.primitive(Double.self, node: .number(numberNode))
         let eosToken = 50
+        let oneToken = 6
         let twoToken = 7
         let rightBraceToken = 2
-        let backend = MockTokenBackend(
+        var backend = MockTokenBackend(
             tokenToText: maps.tokenToText,
             textToTokens: maps.textToTokens,
             eosToken: eosToken,
             endTokens: [eosToken],
             maximumTokens: 6,
-            samplingQueue: [twoToken, rightBraceToken]
+            samplingQueue: [oneToken, rightBraceToken]
         )
 
         var generator = try ConstrainedJSONGenerator(backend: backend, schema: schema)
-        do {
-            _ = try await generator.generate()
-            Issue.record("Expected number out-of-range error.")
-        } catch let error as ConstrainedGenerationError {
-            guard case .numberOutOfRange = error else {
-                Issue.record("Unexpected error: \(error).")
-                return
-            }
-        }
+        #expect(try await generator.generate() == "1")
+
+        backend.samplingQueue = [twoToken]
+        generator = try ConstrainedJSONGenerator(backend: backend, schema: schema)
+        await #expect(throws: ConstrainedGenerationError.self) { try await generator.generate() }
     }
 
     @Test func tokenBudgetExceededThrows() async throws {
@@ -665,15 +745,15 @@ struct StructuredGenerationTests {
         let comma = 1
 
         // Mock maps encode `]` / `"` / `a` but not `[`, so the opening bracket is free.
-        // First element costs 3 tokens (`"`, `a`, `"`). Floor is max(8, budget/10)=8.
-        // With budget 11, remaining after the first element is 8 → not strictly greater
-        // than the floor → force-close. Sampling queue would happily continue with `,`.
+        // Each element costs 3 tokens (`"`, `a`, `"`).
+        // With budget 7, remaining after the first element is 4, and another one with its comma
+        // and `]` needs 5 → force-close. Sampling queue would happily continue with `,`.
         let backend = MockTokenBackend(
             tokenToText: maps.tokenToText,
             textToTokens: maps.textToTokens,
             eosToken: eosToken,
             endTokens: [eosToken],
-            maximumTokens: 11,
+            maximumTokens: 7,
             samplingQueue: [
                 aToken,
                 comma,  // would continue if offered — must not be consumed if we truncate
@@ -852,6 +932,79 @@ struct StructuredGenerationTests {
         let result = try await generator.generate()
         #expect(result == "{}")
         #expect(generator.generatedTokenCount == 2)
+    }
+
+    // MARK: - Tokens that decode with a leading space
+
+    /// Token maps like a SentencePiece vocabulary that adds a leading space:
+    /// the first piece of each text decodes with one.
+    private func spacedTokenMaps() -> (tokenToText: [Int: String], textToTokens: [String: [Int]]) {
+        var maps = objectTokenMaps()
+        maps.tokenToText[0] = " \""
+        maps.tokenToText[1] = " ,"
+        maps.tokenToText[2] = " }"
+        maps.tokenToText[3] = " ]"
+        maps.tokenToText[8] = " a"
+        maps.tokenToText[15] = " {"
+        maps.textToTokens["["] = [17]
+        maps.tokenToText[17] = " ["
+        return maps
+    }
+
+    @Test func objectKeysAndCloseCanDecodeWithLeadingSpaces() async throws {
+        let maps = spacedTokenMaps()
+        let backend = MockTokenBackend(
+            tokenToText: maps.tokenToText,
+            textToTokens: maps.textToTokens,
+            eosToken: 50,
+            endTokens: [50],
+            maximumTokens: 64,
+            samplingQueue: [0, 10, 0, 4, 8, 1, 0, 12, 0, 4, 8, 2]  // "x":"a","z":"a"}
+        )
+        var generator = try ConstrainedJSONGenerator(backend: backend, schema: allOptionalObjectSchema())
+        #expect(try await generator.generate() == #"{"x":"a","z":"a"}"#)
+    }
+
+    @Test func arrayCloseCanDecodeWithLeadingSpace() async throws {
+        let maps = spacedTokenMaps()
+        let array = GenerationSchema.ArrayNode(
+            description: nil,
+            items: .string(.init(enumChoices: ["a"])),
+            minItems: 1,
+            maxItems: 4
+        )
+        let backend = MockTokenBackend(
+            tokenToText: maps.tokenToText,
+            textToTokens: maps.textToTokens,
+            eosToken: 50,
+            endTokens: [50],
+            maximumTokens: 64,
+            samplingQueue: [8, 1, 8, 3]  // "a","a"]
+        )
+        var generator = try ConstrainedJSONGenerator(
+            backend: backend,
+            schema: .primitive([String].self, node: .array(array))
+        )
+        #expect(try await generator.generate() == #"["a","a"]"#)
+    }
+
+    @Test func freeStringDecodesItsTokensTogether() async throws {
+        let maps = baseTokenMaps()
+        var backend = MockTokenBackend(
+            tokenToText: maps.tokenToText,
+            textToTokens: maps.textToTokens,
+            eosToken: 50,
+            endTokens: [50],
+            maximumTokens: 64,
+            samplingQueue: [8, 9, 0]  // ab"
+        )
+        // Like a decoder that strips the leading space of the whole text, not of each token.
+        backend.decodeTogether = { tokens in
+            let pieces = [0: " \"", 8: "a", 9: " b"]
+            return String(tokens.map { pieces[$0]! }.joined().drop { $0 == " " })
+        }
+        var generator = try ConstrainedJSONGenerator(backend: backend, schema: String.generationSchema)
+        #expect(try await generator.generate() == #""a b""#)
     }
 
     // MARK: - Discriminated unions

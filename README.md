@@ -103,7 +103,7 @@ Add this package to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/huggingface/AnyLanguageModel", from: "1.5.0")
+    .package(url: "https://github.com/huggingface/AnyLanguageModel", from: "1.5.3")
 ]
 ```
 
@@ -134,7 +134,7 @@ To enable specific traits, specify them in your package's dependencies:
 dependencies: [
     .package(
         url: "https://github.com/huggingface/AnyLanguageModel.git",
-        from: "1.5.0",
+        from: "1.5.3",
         traits: ["CoreML", "MLX"] // Enable CoreML and MLX support
     )
 ]
@@ -151,7 +151,7 @@ dependencies: [
 > dependencies: [
 >     .package(
 >         url: "https://github.com/huggingface/AnyLanguageModel.git",
->         from: "1.5.0",
+>         from: "1.5.3",
 >         traits: ["CoreML", "MLX", "Llama"]
 >     ),
 >     .package(url: "https://github.com/huggingface/swift-transformers", from: "1.0.0"),           // CoreML
@@ -409,6 +409,15 @@ On Apple platforms, `Attachment(CGImage, orientation:)` retains typed image
 content and orientation. Prompts, builders, and Tool outputs preserve the order
 of text and images, and the OS 26 compatibility transcript continues to store
 images using its existing `Transcript.Segment.image` Codable representation.
+When AnyLanguageModel loads a web image itself,
+for example to apply an orientation or for an MLX model,
+it doesn't store the image or its URL in a URL cache.
+An MLX model loads a web image once
+and keeps it in the session's memory while the conversation has it,
+up to 64 MB for all images.
+If the server doesn't send a `Content-Length`,
+the image might be cut off,
+so the model loads it again for each turn and each round of tool calls.
 
 `SystemLanguageModel` and `FoundationLanguageModel` bridge prompt attachments
 to Foundation Models only in apps built with Swift 6.4 or later
@@ -420,6 +429,10 @@ it goes to Foundation Models as an attachment,
 and otherwise the tool call throws the same error.
 The system bridge requires local file URLs; other provider adapters retain URL
 images in their existing transcript representation.
+`OpenAILanguageModel`, `OpenResponsesLanguageModel`, `AnthropicLanguageModel`,
+and `GeminiLanguageModel` read a prompt's local file and send its data.
+They read it again for each request that includes the prompt,
+so the file must remain at its URL while the session uses it.
 
 Ordinary Tool outputs read local image files once when the output is created,
 and retain the image bytes and MIME type in the compatibility transcript.
@@ -433,7 +446,14 @@ position without downloading the image; the transcript retains the image segment
 In Tool outputs, an image type that the API doesn't take is sent as `<image>` text:
 Anthropic takes JPEG, PNG, GIF, and WebP,
 and Gemini takes PNG, JPEG, and WebP.
-In an Anthropic prompt, a local file with another extension throws an error.
+In a prompt, `AnthropicLanguageModel`, `GeminiLanguageModel`,
+`OpenAILanguageModel`, and `OpenResponsesLanguageModel` throw an error
+for a local file that can't be read or whose extension isn't for a type they send:
+JPEG, PNG, GIF, and WebP, or for Gemini, PNG, JPEG, WebP, HEIC, and HEIF.
+With a base URL that isn't OpenAI's,
+`OpenAILanguageModel` and `OpenResponsesLanguageModel` send the file's URL instead,
+because a server such as llama-server or vLLM can read files of its own.
+They also send a URL with a host, such as `file://photos/house.jpg`, unchanged.
 Ollama takes only image data,
 so it sends any image URL in a prompt, and a remote URL in a Tool output,
 as text without downloading it.
@@ -775,7 +795,8 @@ that makes a request on the same session never finishes.
 projection for that request; `session.transcript` remains the canonical history,
 unless the transform writes to the `history` session property.
 
-When a turn is replayed on OpenAI (both API variants), Open Responses, and Gemini,
+When a turn is replayed on OpenAI (both API variants), Open Responses,
+Anthropic, Gemini, and Ollama,
 edits to a string response take precedence
 over the text the session stored when it wrote the turn:
 a changed or removed response sends only its current text and the turn's calls.
@@ -992,9 +1013,10 @@ to log or limit requests,
 or to answer requests in tests without a network connection.
 
 By default, a model uses `makeDefaultTransport()`,
-which returns a `URLSession` with the default configuration.
+which returns a `URLSession` with the default configuration,
+but without a URL cache.
 With the `AsyncHTTPClient` [trait](#package-traits),
-it returns AsyncHTTPClient's shared `HTTPClient` instead.
+it returns AsyncHTTPClient's `HTTPClient.shared` instead.
 On WASI, there's no default transport,
 so instead provide a remote model one of your own
 ([see below](#transports-on-wasi)).
@@ -1011,6 +1033,30 @@ let model = OllamaLanguageModel(
 )
 ```
 
+> [!WARNING]
+> If you make your own `HTTPClient`, turn off its redirects:
+>
+> ```swift
+> var configuration = HTTPClient.Configuration()
+> configuration.redirectConfiguration = .disallow
+> ```
+>
+> Otherwise, a server can redirect a request to another server
+> and `HTTPClient` sends your Anthropic or Gemini API key there.
+> AnyLanguageModel can't prevent that for a client that you make.
+> `HTTPClient.shared` and `URLSession` are safe to use as they are.
+
+A `URLSession` that you pass can have a URL cache.
+A model's requests and responses aren't stored in it,
+so your API key and prompts don't reach its file on disk.
+AnyLanguageModel 1.5.2 and earlier could store them, and an update doesn't remove those entries.
+To remove them, call `URLCache.shared.removeAllCachedResponses()` once,
+and do the same with the cache of a session that you passed.
+The call returns before the entries are gone, so the app must keep running for a few seconds after it.
+A command-line tool can instead delete the complete folder
+`~/Library/Caches/<bundle identifier or process name>`,
+as larger answers are in `fsCachedData` and the key is usually in `Cache.db-wal`.
+
 To write your own transport,
 conform a type to `HTTPTransport`
 and implement `send(request:body:timeout:responseHandler:)`.
@@ -1018,6 +1064,8 @@ The transport sends the request
 and gives the response to `responseHandler`,
 which reads the body as it arrives.
 The request ends when the handler returns.
+A transport that calls `URLSession` itself must keep requests out of its URL cache,
+for example with a session whose configuration has no `urlCache`.
 This transport prints each request and its response status,
 then passes the request to another transport:
 
@@ -1060,7 +1108,8 @@ A response that calls tools makes a request for each round,
 so a transport that limits concurrent requests counts each round separately.
 The documentation comment for `send(request:body:timeout:responseHandler:)`
 gives the rules that every transport must obey,
-such as how to handle cancellation and when not to retry a request.
+such as how to handle cancellation, when not to retry a request,
+and which redirects not to follow.
 
 In tests, a fake transport can answer each request with a fixed response:
 
@@ -1103,6 +1152,14 @@ the successful HTTP response, and the failed event's JSON data in `body`.
 Network failures throw the transport's own error,
 such as `URLError` or AsyncHTTPClient's `HTTPClientError`.
 
+A `URLSession` and `HTTPClient.shared` don't follow a redirect
+to another scheme, host, or port,
+so your prompt and API key go only to the server that you chose.
+The model throws an `HTTPTransportError` with the redirect response instead.
+An `HTTPClient` that you make never sends the prompt to another server,
+but it can send an Anthropic or a Gemini API key there
+unless you [turn off its redirects](#http-transport).
+
 Streamed requests give the model's `responseStartTimeout` to the transport
 as the `timeout` of `send(request:body:timeout:responseHandler:)`.
 Set it to give a model more time to start its response,
@@ -1121,7 +1178,14 @@ With `nil`, the transport decides:
 a `URLSession` uses its configuration's `timeoutIntervalForRequest`,
 and AsyncHTTPClient waits up to 180 seconds for the response to start.
 The two transports apply a timeout differently.
-AsyncHTTPClient applies it only until the response starts.
+AsyncHTTPClient applies it until the response starts.
+After that, `HTTPClient.shared` limits each pause in the response to 180 seconds,
+or to your `responseStartTimeout` if that's longer.
+A response that pauses for longer fails with `HTTPClientError.readTimeout`,
+but one that keeps sending data can take any time in total.
+An `HTTPClient` that you make has no such limit.
+It applies its configuration's read timeout instead,
+if it has one, to each pause before and after the response starts.
 A `URLSession` applies it to each pause in the response,
 so it also limits the wait between parts of a stream.
 On Linux, a `URLSession` counts only whole seconds,
@@ -1152,6 +1216,10 @@ import HTTPTypes
 import JavaScriptEventLoop
 import JavaScriptKit
 
+struct RedirectError: Error, CustomStringConvertible {
+    var description: String { "The server redirected the request, which wasn't followed." }
+}
+
 struct FetchTransport: HTTPTransport {
     func send<Return>(
         request: HTTPRequest,
@@ -1172,6 +1240,8 @@ struct FetchTransport: HTTPTransport {
         let options = JSObject()
         options.method = .string(request.method.rawValue)
         options.headers = .object(headers)
+        // A redirect could send the prompt and the API key to another server.
+        options.redirect = .string("manual")
        
         if let body {
             options.body = .string(String(decoding: body, as: UTF8.self))
@@ -1201,6 +1271,10 @@ struct FetchTransport: HTTPTransport {
             let fetch = JSObject.global.fetch.function!
             let response = try await JSPromise(fetch(url.absoluteString, options).object!)!.value.object!
             clearTimer()
+            // A browser hides the status and headers of a redirect that it didn't follow.
+            if response.type.string == "opaqueredirect" {
+                throw HTTPTransportError(kind: .invalidResponse, underlyingError: RedirectError())
+            }
             let text = try await JSPromise(response.text!().object!)!.value.string!
             return (response, text)
         } onCancel: {
@@ -1333,7 +1407,11 @@ say which API they follow.
 - A structured response is recorded in the transcript as JSON text,
   not as a structured segment.
 - A session created from a transcript restores `instructions`
-  only when the first entry is instructions with a single text segment.
+  only when the first entry is instructions with at least one text segment.
+  It joins the entry's text segments with newlines and leaves out its other segments.
+- The `localizedDescription` of a `LanguageModelSession.GenerationError`
+  is its context's `debugDescription`, such as a provider's reason.
+  Foundation Models returns a fixed text for each case.
 - Writing the `history` session property from dynamic instructions or a Tool's `call`
   stops the process with a precondition failure.
   Foundation Models 27 ignores the write.
@@ -1441,7 +1519,7 @@ Enable the trait in Package.swift:
 ```swift
 .package(
     url: "https://github.com/huggingface/AnyLanguageModel.git",
-    from: "1.5.0",
+    from: "1.5.3",
     traits: ["CoreML"]
 )
 ```
@@ -1480,12 +1558,14 @@ mlxOptions.additionalContext = [
     "turn_count": .int(3),
     "verbose": .bool(true),
 ]
-// Override the sampler. Unset fields inherit from GenerationOptions.sampling.
+// Override the sampler. Unset topP and topK inherit from GenerationOptions.sampling.
 mlxOptions.topP = 0.9
 mlxOptions.topK = 40
 mlxOptions.minP = 0.05
 mlxOptions.repetitionPenalty = 1.1
 mlxOptions.repetitionContextSize = 64
+mlxOptions.presencePenalty = 1.5
+mlxOptions.presenceContextSize = 64
 options[custom: MLXLanguageModel.self] = mlxOptions
 
 let response = try await session.respond(
@@ -1502,11 +1582,32 @@ By default, images are passed through without an explicit resize override
 
 You can also set `additionalContext` to provide extra JSON template variables
 for model-specific chat templates.
+When a model writes the JSON of a structured response,
+`enable_thinking` is `false` unless you set it yourself,
+because a model such as Qwen3 can't write its thought before the JSON.
 
-The sampling fields (`topP`, `topK`, `minP`, `repetitionPenalty`, `repetitionContextSize`)
+The `topP` and `topK` fields
 override the matching values from `GenerationOptions.sampling`.
 Leave them `nil` to inherit those values,
 or to use MLX's defaults when neither is set.
+
+`GenerationOptions.sampling` has no value for the other sampler fields,
+so leaving one of them `nil` uses its default:
+
+| Field                   | Regular generation | Structured generation |
+| ----------------------- | ------------------ | --------------------- |
+| `minP`                  | `0`                | `0`                   |
+| `repetitionPenalty`     | none               | `1.1`                 |
+| `repetitionContextSize` | `20`               | `64`                  |
+| `presencePenalty`       | none               | none                  |
+| `presenceContextSize`   | `20`               | `20`                  |
+
+A positive `presencePenalty` lowers the scores of tokens
+that appear in the last `presenceContextSize` tokens.
+A `nil` or `0` penalty, or a window of `0` or less, turns the presence penalty off.
+While the penalty is on,
+a window larger than `Int32.max` makes the request throw an error
+before the model loads.
 
 GPU cache behavior can be configured when creating the model:
 
@@ -1514,6 +1615,39 @@ GPU cache behavior can be configured when creating the model:
 let model = MLXLanguageModel(
     modelId: "mlx-community/Qwen3.5-4B-MLX-4bit",
     gpuMemory: .automatic
+)
+```
+
+The configuration controls MLX's cache limit (`MLX.Memory.cacheLimit`),
+which is one setting for the whole process.
+All `MLXLanguageModel` instances, your app,
+and any other package that uses MLX share the same value.
+The model sets the idle limit when you create it and no generation is active,
+the active limit when a generation starts,
+and the idle limit again when the last active generation ends
+or when you remove a model from the cache.
+When it sets the idle limit,
+the model also frees cached buffers until the cache fits in that limit,
+so the next generation allocates again the buffers that it needs.
+Removing a model also clears the whole cache
+if `clearCacheOnEviction` is `true` in any of the configurations
+that have the largest idle limit.
+If a generation is active, that happens when the last one ends.
+With more than one configuration,
+the model uses the largest active limit of the active generations
+and the largest idle limit of all configurations in the process.
+The model does not restore an earlier value,
+so a limit that your app or another package sets
+stays in effect only until the model's next change.
+To use one limit in the whole process,
+and to keep the cached buffers between generations,
+give all models a configuration with that value as both limits:
+
+```swift
+let limit = 256 * 1024 * 1024
+let model = MLXLanguageModel(
+    modelId: "mlx-community/Qwen3.5-4B-MLX-4bit",
+    gpuMemory: .init(activeCacheLimit: limit, idleCacheLimit: limit)
 )
 ```
 
@@ -1538,7 +1672,7 @@ Enable the trait in Package.swift:
 ```swift
 .package(
     url: "https://github.com/huggingface/AnyLanguageModel.git",
-    from: "1.5.0",
+    from: "1.5.3",
     traits: ["MLX"]
 )
 ```
@@ -1589,7 +1723,7 @@ Enable the trait in Package.swift:
 ```swift
 .package(
     url: "https://github.com/huggingface/AnyLanguageModel.git",
-    from: "1.5.0",
+    from: "1.5.3",
     traits: ["Llama"]
 )
 ```
@@ -1740,6 +1874,8 @@ let model = OllamaLanguageModel(
 
 For local models, make sure you're using a vision‑capable model
 (for example, a `-vl` variant).
+Pass images as data, because Ollama takes only image data
+and this model sends an image URL as text.
 You can combine multiple images:
 
 ```swift
@@ -1748,8 +1884,14 @@ let session = LanguageModelSession(model: model)
 let response = try await session.respond(
     to: "Compare these posters and summarize their differences",
     images: [
-        .init(url: URL(string: "https://example.com/poster1.jpg")!),
-        .init(url: URL(fileURLWithPath: "/path/to/poster2.jpg"))
+        .init(
+            data: try Data(contentsOf: URL(fileURLWithPath: "/path/to/poster1.jpg")),
+            mimeType: "image/jpeg"
+        ),
+        .init(
+            data: try Data(contentsOf: URL(fileURLWithPath: "/path/to/poster2.jpg")),
+            mimeType: "image/jpeg"
+        )
     ]
 )
 print(response.content)
@@ -1943,6 +2085,18 @@ let session = LanguageModelSession(model: model, tools: [WeatherTool()])
 let response = try await session.respond {
     Prompt("What's the weather like in San Francisco?")
 }
+```
+
+The Messages API requires a token limit in each request.
+Without `maximumResponseTokens`, the limit is 1024 tokens,
+and a response that is cut off there throws `LanguageModelSession.GenerationError.decodingFailure`.
+Set the option for longer answers:
+
+```swift
+let response = try await session.respond(
+    to: "Write a detailed travel guide to San Francisco",
+    options: GenerationOptions(maximumResponseTokens: 8192)
+)
 ```
 
 You can include images with your prompt.

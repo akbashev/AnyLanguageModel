@@ -7,6 +7,8 @@ import Testing
 extension SessionPropertyValues {
     @SessionPropertyEntry var revision = 0
     @SessionPropertyEntry var optionalSelection: String? = nil
+    @SessionPropertyEntry var optionalTone: String? = "warm"
+    @SessionPropertyEntry var nestedOptional: Int?? = .some(.none)
     @SessionPropertyEntry var items: [Int] = []
     @SessionPropertyEntry var mode: SessionPropertyMode = .first
     @SessionPropertyEntry var counter = SessionPropertyCounter()
@@ -234,6 +236,58 @@ struct SessionPropertyTests {
         #expect(session.properties.mode == .second)
     }
 
+    /// As in Foundation Models, an optional property reads its default until it's set,
+    /// and a property set to `nil` stays `nil`.
+    @Test func optionalPropertiesReadTheirDefaultUntilSet() {
+        let session = LanguageModelSession(model: SessionPropertyFixtureModel())
+        #expect(session.properties.optionalTone == "warm")
+        session.properties.optionalTone = nil
+        #expect(session.properties.optionalTone == nil)
+        session.properties.optionalTone = "cool"
+        #expect(session.properties.optionalTone == "cool")
+        session.properties.optionalTone = nil
+        #expect(session.properties.optionalTone == nil)
+
+        // Setting `nil` before the first read also replaces the default.
+        let other = LanguageModelSession(model: SessionPropertyFixtureModel())
+        other.properties.optionalTone = nil
+        #expect(other.properties.optionalTone == nil)
+
+        // A change in place starts from the default.
+        let appended = LanguageModelSession(model: SessionPropertyFixtureModel())
+        appended.properties.optionalTone?.append("er")
+        #expect(appended.properties.optionalTone == "warmer")
+    }
+
+    @Test func nestedOptionalPropertiesKeepEachLevel() {
+        let session = LanguageModelSession(model: SessionPropertyFixtureModel())
+        #expect(session.properties.nestedOptional == .some(.none))
+        session.properties.nestedOptional = .none
+        #expect(session.properties.nestedOptional == .none)
+        session.properties.nestedOptional = .some(.none)
+        #expect(session.properties.nestedOptional == .some(.none))
+        session.properties.nestedOptional = 3
+        #expect(session.properties.nestedOptional == 3)
+    }
+
+    @Test func optionalDefaultsAreEvaluatedOncePerSession() {
+        let session = LanguageModelSession(model: SessionPropertyFixtureModel())
+        let evaluations = Locked(0)
+        CountedOptionalKey.$evaluations.withValue(evaluations) {
+            #expect(session.properties[CountedOptionalKey.self] == 1)
+            #expect(session.properties[CountedOptionalKey.self] == 1)
+        }
+        #expect(evaluations.withLock { $0 } == 1)
+    }
+
+    /// A nested profile and its dynamic instructions read the default, and then an explicit `nil`.
+    @Test func nestedProfilesReadOptionalDefaults() {
+        let session = LanguageModelSession(profile: OptionalToneProfile())
+        #expect(session.resolvedRequestContext().instructions?.description == "Profile warm, instructions warm")
+        session.properties.optionalTone = nil
+        #expect(session.resolvedRequestContext().instructions?.description == "Profile none, instructions none")
+    }
+
     @Test func historyObservationTracksSessionTranscriptChanges() async throws {
         let session = LanguageModelSession(model: CompletingSessionPropertyModel())
         let changed = Locked(false)
@@ -315,6 +369,54 @@ struct SessionPropertyTests {
         #expect(session.transcript[1] == prompt)
     }
 
+    /// Before the Tool returns, its task can't write the history.
+    @Test func aTaskThatOutlivesAToolUsesTheSessionHistory() async throws {
+        let (resume, resumeContinuation) = AsyncStream<Void>.makeStream()
+        let tool = OutlivingTaskTool(resume: resume)
+        let session = LanguageModelSession(model: SessionPropertyFixtureModel(), tools: [tool])
+        session.properties.history = [.prompt(.init(segments: [.text(.init(content: "Earlier"))]))]
+        tool.session.withLock { $0 = session }
+        let bound = try #require(session.resolvedRequestContext().toolsForExecution(in: session).first)
+        _ = try await bound.makeOutputSegments(from: GeneratedContent("start"))
+
+        let replacement = Transcript.Entry.prompt(.init(segments: [.text(.init(content: "Replacement"))]))
+        session.properties.history = [replacement, replacement]
+        resumeContinuation.yield()
+        let count = await tool.task.withLock { $0 }?.value
+
+        #expect(count == 2)
+        #expect(session.properties.history.isEmpty)
+    }
+
+    @Test func aTaskThatOutlivesACallbackUsesTheSessionHistory() async throws {
+        let (resume, resumeContinuation) = AsyncStream<Void>.makeStream()
+        let sessionBox = Locked<LanguageModelSession?>(nil)
+        let task = Locked<Task<Int?, Never>?>(nil)
+        let session = LanguageModelSession(
+            profile: LanguageModelSession.Profile { Instructions("Summarize") }
+                .model(CompletingSessionPropertyModel())
+                .onResponse { _ in
+                    guard task.withLock({ $0 }) == nil else { return }
+                    let session = sessionBox.withLock { $0 }
+                    let outliving = Task {
+                        for await _ in resume.prefix(1) {}
+                        let count = session?.properties.history.count
+                        session?.properties.history = []
+                        return count
+                    }
+                    task.withLock { $0 = outliving }
+                }
+        )
+        sessionBox.withLock { $0 = session }
+        _ = try await session.respond(to: "First")
+        _ = try await session.respond(to: "Second")
+        resumeContinuation.yield()
+        let count = await task.withLock { $0 }?.value
+
+        #expect(count == 4)
+        #expect(session.properties.history.isEmpty)
+    }
+
     @Test func boundHistoryOnlyAppliesToItsOwningSession() {
         let earlier = Transcript.Entry.prompt(.init(segments: [.text(.init(content: "Earlier"))]))
         let replacement = Transcript.Entry.prompt(.init(segments: [.text(.init(content: "Replacement"))]))
@@ -382,7 +484,62 @@ private enum DerivedPropertyKey: SessionPropertyKey {
     }
 }
 
+private enum CountedOptionalKey: SessionPropertyKey {
+    @TaskLocal static var evaluations: Locked<Int>?
+
+    static var defaultValue: Int? {
+        evaluations?.withLock {
+            $0 += 1
+            return $0
+        }
+    }
+}
+
+private struct OptionalToneProfile: LanguageModelSession.DynamicProfile {
+    var body: some LanguageModelSession.DynamicProfile {
+        OptionalToneLeafProfile().model(SessionPropertyFixtureModel())
+    }
+}
+
+private struct OptionalToneLeafProfile: LanguageModelSession.DynamicProfile {
+    @LanguageModelSession.SessionProperty(\.optionalTone) private var tone
+
+    var body: some LanguageModelSession.DynamicProfile {
+        LanguageModelSession.Profile { OptionalToneInstructions(profileTone: tone) }
+    }
+}
+
+private struct OptionalToneInstructions: DynamicInstructions {
+    let profileTone: String?
+    @SessionProperty(\.optionalTone) private var tone
+
+    var body: some DynamicInstructions {
+        Instructions("Profile \(profileTone ?? "none"), instructions \(tone ?? "none")")
+    }
+}
+
 private enum PausedHistoryError: Error { case failed }
+
+/// Starts a task that replaces the session's history after the call.
+private struct OutlivingTaskTool: Tool {
+    let name = "outliving"
+    let description = "Starts a task"
+    let resume: AsyncStream<Void>
+    let session = Locked<LanguageModelSession?>(nil)
+    let task = Locked<Task<Int?, Never>?>(nil)
+
+    func call(arguments: String) async throws -> String {
+        let session = session.withLock { $0 }
+        let outliving = Task { [resume] in
+            for await _ in resume.prefix(1) {}
+            let count = session?.properties.history.count
+            session?.properties.history = []
+            return count
+        }
+        task.withLock { $0 = outliving }
+        return "Started"
+    }
+}
 
 private struct PausedHistoryModel: LanguageModel {
     typealias UnavailableReason = Never

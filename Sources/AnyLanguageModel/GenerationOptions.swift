@@ -89,6 +89,37 @@ public struct GenerationOptions: Sendable, Equatable {
     /// response every time, but other strategies offer results that often
     /// sound more natural to a person.
     ///
+    /// The sampling strategy tunes the output,
+    /// so a model that can't apply it ignores it and throws no error.
+    /// Models handle it as follows:
+    ///
+    /// - ``SystemLanguageModel``, ``PrivateCloudComputeLanguageModel``, and ``FoundationLanguageModel``
+    ///   pass the strategy and its seed to Foundation Models.
+    /// - ``OllamaLanguageModel`` sends a top-k count as `top_k`,
+    ///   a probability threshold as `top_p`, and a seed as `seed`.
+    ///   Ollama has no greedy setting,
+    ///   so for ``SamplingMode/greedy`` the model sends a temperature of `0` in place of ``temperature``.
+    ///   A custom option with the same key replaces each of these values.
+    /// - `MLXLanguageModel` applies a top-k count, a probability threshold, and a seed.
+    ///   Its `topK` and `topP` custom options replace the count and the threshold.
+    ///   For ``SamplingMode/greedy``, it uses a temperature of `0` in place of ``temperature``.
+    /// - `LlamaLanguageModel` applies each strategy.
+    ///   With a strategy, it doesn't use its `topK` and `topP` custom options,
+    ///   and the strategy's seed replaces its `seed` custom option.
+    ///   Its `mirostat` custom option replaces the strategy and the strategy's seed.
+    /// - `CoreMLLanguageModel` applies each strategy and ignores the seed.
+    ///   Without a strategy, it samples if ``temperature`` is above `0`,
+    ///   and picks the most likely token if it's `0`.
+    ///   Without either, it picks the most likely token for a text response,
+    ///   and samples for a structured response.
+    ///   A structured response uses a probability threshold of `0.95` unless the strategy sets one.
+    /// - ``AnthropicLanguageModel``, ``GeminiLanguageModel``, ``OpenAILanguageModel``,
+    ///   and ``OpenResponsesLanguageModel`` ignore the strategy and its seed.
+    ///   To set them, use the custom options of the model:
+    ///   `topP` and `topK` for ``AnthropicLanguageModel``,
+    ///   `topP` and `seed` for ``OpenAILanguageModel``, which sends `seed` only to the Chat Completions API,
+    ///   and `topP` for ``OpenResponsesLanguageModel``.
+    ///
     /// - Note: Leaving the `sampling` nil lets the system choose a
     ///   a reasonable default on your behalf.
     public var sampling: SamplingMode?
@@ -115,6 +146,29 @@ public struct GenerationOptions: Sendable, Equatable {
     /// predictable responses, while high temperatures give the model more
     /// creative license.
     ///
+    /// No model checks the value or limits it to a range.
+    /// Models handle it as follows:
+    ///
+    /// - ``SystemLanguageModel``, ``PrivateCloudComputeLanguageModel``, and ``FoundationLanguageModel``
+    ///   pass it to Foundation Models.
+    /// - ``OpenAILanguageModel``, ``OpenResponsesLanguageModel``, ``AnthropicLanguageModel``,
+    ///   and ``GeminiLanguageModel`` send it as the API's `temperature` setting,
+    ///   and the API can reject a value outside its range.
+    /// - ``OllamaLanguageModel`` sends it as the `temperature` option,
+    ///   except with ``SamplingMode/greedy``, for which it sends `0`.
+    ///   A `temperature` key in its custom options replaces both.
+    /// - `MLXLanguageModel` applies it, except with ``SamplingMode/greedy``, for which it uses `0`.
+    ///   Without a temperature, it uses `0.6` for a text response and `0.2` for a structured response.
+    /// - `LlamaLanguageModel` applies it, except with ``SamplingMode/greedy``, which uses no temperature.
+    ///   Its `temperature` custom option replaces it.
+    ///   Without either, it uses `0.8` for a text response and `0.2` for a structured response.
+    /// - `CoreMLLanguageModel` applies a temperature above `0`,
+    ///   except with ``SamplingMode/greedy``, which uses no temperature.
+    ///   With a temperature of `0`, it picks the most likely token, unless ``sampling`` has a random strategy.
+    ///   Without a temperature, it uses `0.2` for a structured response.
+    ///   A text response then picks the most likely token,
+    ///   or uses a temperature of `1` with a random strategy.
+    ///
     /// - Note: Leaving `temperature` nil lets the system choose a reasonable
     ///   default on your behalf.
     public var temperature: Double?
@@ -122,12 +176,30 @@ public struct GenerationOptions: Sendable, Equatable {
     /// The maximum number of tokens the model is allowed to produce in its response.
     ///
     /// If the model produce `maximumResponseTokens` before it naturally completes its response,
-    /// the response will be terminated early. No error will be thrown. This property
-    /// can be used to protect against unexpectedly verbose responses and runaway generations.
+    /// the response will be terminated early. No error will be thrown for a text response.
+    /// The OpenAI, Open Responses, Anthropic, and Gemini models throw
+    /// ``LanguageModelSession/GenerationError/decodingFailure(_:)``
+    /// if the part that arrived isn't usable:
+    /// a structured response that isn't complete, a reply without text, or a tool call.
+    /// Gemini sends each tool call whole, so its tool calls still run.
+    /// The MLX, llama.cpp, and Core ML models shorten strings and arrays
+    /// to fit a structured response in the limit,
+    /// and throw an error if it still isn't complete.
+    /// They give one string at most half of the limit, even when all of it would fit,
+    /// so allow more than twice the tokens of the longest string.
+    /// This property can be used to protect against unexpectedly verbose responses and runaway generations.
     ///
     /// If no value is specified, then the model is allowed to produce the longest answer
     /// its context size supports. If the response exceeds that limit without terminating,
     /// an error will be thrown.
+    /// The hosted models differ.
+    /// The OpenAI, Open Responses, and Gemini models leave the limit to the provider,
+    /// and return the text that arrived before it.
+    /// The Anthropic model asks for at most 1024 tokens, and throws
+    /// ``LanguageModelSession/GenerationError/decodingFailure(_:)`` if that cuts off the response.
+    /// The MLX, llama.cpp, and Core ML models limit a structured response to 512 tokens.
+    /// The llama.cpp model limits a text response to 100 tokens, and the Core ML model to 2048,
+    /// and both return the text that they have by then.
     public var maximumResponseTokens: Int?
 
     /// The tool calling requirements.

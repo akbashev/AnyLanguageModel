@@ -1,19 +1,40 @@
 enum TranscriptEntryKey: Hashable, Sendable {
     case entry(String)
-    case toolOutput(round: String?, call: String)
+    /// The `occurrence` counts the round's earlier outputs with the same call ID,
+    /// because two calls in one round can share an ID.
+    case toolOutput(round: String?, call: String, occurrence: Int)
+
+    /// The key of the round's first output with the same call ID, or the key itself for another entry.
+    var firstOccurrence: Self {
+        guard case .toolOutput(let round, let call, _) = self else { return self }
+        return .toolOutput(round: round, call: call, occurrence: 0)
+    }
+
+    /// Whether the key is of a round's calls, or of one of their outputs.
+    func isInRound(_ id: String) -> Bool {
+        switch self {
+        case .entry(let entry): entry == id
+        case .toolOutput(let round, _, _): round == id
+        }
+    }
 }
 
 // Provider call IDs are scoped to their Tool round, not to the whole transcript.
 func keyedTranscriptEntries(_ entries: [Transcript.Entry]) -> [(key: TranscriptEntryKey, entry: Transcript.Entry)] {
     var round: String?
+    var occurrences: [String: Int] = [:]
     return entries.map { entry in
         let key: TranscriptEntryKey
         switch entry {
         case .toolCalls(let calls):
             round = calls.id
+            occurrences = [:]
             key = .entry(entry.id)
         case .toolOutput:
-            key = .toolOutput(round: round, call: entry.id)
+            // Without its calls, an output can't be told from another one with its ID.
+            let occurrence = round == nil ? 0 : occurrences[entry.id, default: 0]
+            occurrences[entry.id] = occurrence + 1
+            key = .toolOutput(round: round, call: entry.id, occurrence: occurrence)
         case .instructions, .prompt, .response:
             round = nil
             key = .entry(entry.id)
@@ -63,7 +84,7 @@ func removingProtectedTranscriptEntries(
     let durableKeys = Set(originalItems.map(\.key).filter { !protectedKeys.contains($0) })
     let protectedCallIDs = Set(
         originalItems.compactMap { item -> String? in
-            guard protectedKeys.contains(item.key), case .toolOutput(_, let call) = item.key else { return nil }
+            guard protectedKeys.contains(item.key), case .toolOutput(_, let call, _) = item.key else { return nil }
             return call
         }
     )
@@ -78,7 +99,7 @@ func removingProtectedTranscriptEntries(
     var candidates: [Int] = []
     var dropped: Set<Int> = []
     for (index, item) in items.enumerated() {
-        guard case .toolOutput(let round, let call) = item.key, protectedCallIDs.contains(call) else { continue }
+        guard case .toolOutput(let round, let call, _) = item.key, protectedCallIDs.contains(call) else { continue }
         if durableKeys.contains(item.key) {
             candidates.append(index)
         } else if let round, !originalRounds.contains(round), !protectedEntries.contains(item.entry) {
@@ -135,7 +156,7 @@ func removingAppendedTranscriptEntries(
     for item in originalItems {
         if case .toolCalls(let calls) = item.entry { knownRounds.insert(calls.id) }
         if appended.keys.contains(item.key) {
-            if case .toolOutput(_, let call) = item.key { appendedCallIDs.insert(call) }
+            if case .toolOutput(_, let call, _) = item.key { appendedCallIDs.insert(call) }
         } else if case .toolCalls(let calls) = item.entry {
             earlierRounds.insert(calls.id)
         }
@@ -147,15 +168,15 @@ func removingAppendedTranscriptEntries(
         return appended.keys.contains(item.key) && !remainingKeys.contains(item.key)
     }.map(\.entry)
     let items = keyedEntries.filter { item in
-        guard !appended.keys.contains(item.key) else { return false }
-        guard case .toolOutput(let round?, _) = item.key, !knownRounds.contains(round),
+        guard !appended.keys.contains(item.key), !appended.keys.contains(item.key.firstOccurrence) else { return false }
+        guard case .toolOutput(let round?, _, _) = item.key, !knownRounds.contains(round),
             let index = movedOutputs.firstIndex(of: item.entry)
         else { return true }
         movedOutputs.remove(at: index)
         return false
     }
     let candidates = items.indices.filter { index in
-        guard case .toolOutput(let round, let call) = items[index].key else { return false }
+        guard case .toolOutput(let round, let call, _) = items[index].key else { return false }
         return appendedCallIDs.contains(call) && earlierRounds.contains(round)
     }
     let claimed = claimingOutputs(
@@ -235,7 +256,7 @@ func toolContinuationMessages<Message>(
 /// ``Transcript/ToolCalls/providerMetadata``, and the text that a response replays in
 /// ``Transcript/Response/providerMetadata``.
 ///
-/// Anthropic, Chat Completions, the OpenAI Responses API, and Open Responses share this key,
+/// Anthropic, Chat Completions, the OpenAI Responses API, Open Responses, and Ollama share this key,
 /// so a transcript that moves between them replays each piece of text once.
 /// The key keeps its original name because saved transcripts contain it.
 let assistantContentMetadataKey = "openai.content"

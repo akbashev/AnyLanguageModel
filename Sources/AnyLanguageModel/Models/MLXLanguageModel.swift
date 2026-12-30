@@ -20,6 +20,59 @@ import Foundation
     import HuggingFace
     import Tokenizers
 
+    extension ModelContext {
+        /// Loads the web images that this context's processor would load with a URL cache.
+        ///
+        /// Only the processor of a vision model reads images.
+        fileprivate func loadingWebImages(
+            in input: MLXLMCommon.UserInput,
+            for session: LanguageModelSession
+        ) async throws -> MLXLMCommon.UserInput {
+            model is any VLMModel ? try await input.loadingWebImages(keepingIn: session.webImages) : input
+        }
+    }
+
+    extension MLXLMCommon.UserInput {
+        /// Returns this input with each web image loaded, without a URL cache.
+        ///
+        /// An image that `store` has isn't loaded again.
+        /// Afterward, `store` has only images of this input,
+        /// so one that has left the conversation is released.
+        /// The first ones that fit in `limit` bytes are kept, in the form in which they were loaded.
+        /// One that might be cut off isn't kept, so the next prompt loads it again.
+        func loadingWebImages(
+            keepingIn store: Locked<[URL: Data]>,
+            limit: Int = 64 * 1024 * 1024
+        ) async throws -> Self {
+            var input = self
+            var known = store.withLock { $0.mapValues { WebImage.Download(data: $0, isComplete: true) } }
+            var kept: [URL: Data] = [:]
+            // After an error too, so another attempt doesn't load the same images again.
+            defer { store.withLock { $0 = kept } }
+            for (index, image) in images.enumerated() {
+                guard case .url(let url) = image.source, WebImage.isWebURL(url) else { continue }
+                let address = url.absoluteURL
+                if known[address] == nil { known[address] = try await WebImage.download(at: url) }
+                guard let download = known[address], let loaded = CIImage(data: download.data) else {
+                    throw WebImageError(url: url)
+                }
+                input.images[index].source = .ciImage(loaded)
+                let data = download.data
+                if download.isComplete, kept.values.reduce(data.count, { $0 + $1.count }) <= limit {
+                    kept[address] = data
+                }
+            }
+            return input
+        }
+    }
+
+    /// The error for a web image that can't be loaded, with the description that MLX's own error has.
+    private struct WebImageError: LocalizedError {
+        let url: URL
+
+        var errorDescription: String? { "Unable to load image from URL: \(url.path)." }
+    }
+
     /// Keeps vocabulary-derived tokens alive with the loaded model and tokenizer.
     private struct LoadedModelContext {
         let context: ModelContext
@@ -41,7 +94,7 @@ import Foundation
     }
 
     /// Coordinates a bounded in-memory cache with structured, coalesced loading.
-    private final class ModelContextCache {
+    private final class ModelContextCache: @unchecked Sendable {
         private let cache: NSCache<NSString, CachedModelState>
         private let inFlight = Locked<[String: Task<CachedModelState, Error>]>([:])
 
@@ -58,9 +111,10 @@ import Foundation
             loader: @escaping @Sendable () async throws -> ModelContext
         ) async throws -> LoadedModelContext {
             let cacheKey = key as NSString
-            if let cached = cache.object(forKey: cacheKey),
-                case .loaded(let context) = cached.value
-            {
+            // The cache returns an autoreleased object,
+            // which would keep the model in memory after a request that never suspends.
+            let cached = autoreleasepool { cache.object(forKey: cacheKey)?.value }
+            if case .loaded(let context) = cached {
                 return context
             }
 
@@ -182,8 +236,16 @@ import Foundation
         }
     }
 
+    /// Runs `body`, which changes only MLX's cache, and ignores an MLX error.
+    ///
+    /// The first use of the cache starts Metal, which fails without a device or MLX's shader library.
+    /// MLX's default error handler would then stop the process, even if the app never uses the model.
+    private func ignoringMLXErrors(_ body: () -> Void) {
+        try? withError { _ in body() }
+    }
+
     /// Shared cache across MLXLanguageModel instances.
-    private nonisolated(unsafe) let modelCache = ModelContextCache(countLimit: 3)
+    private let sharedModelCache = ModelContextCache(countLimit: 3)
 
     // MARK: - MLXLanguageModel
 
@@ -195,6 +257,15 @@ import Foundation
     /// ```swift
     /// let model = MLXLanguageModel(modelId: "mlx-community/Llama-3.2-3B-Instruct-4bit")
     /// ```
+    ///
+    /// When a session has tools and a response has a schema,
+    /// the model calls tools first, as it does for a text response.
+    /// It then generates the structured content from the tool calls and their outputs,
+    /// and can't call a tool while it does.
+    ///
+    /// The model reads a tool's output as text.
+    /// An image in the output becomes the text `<image>` at its position,
+    /// so the model doesn't see the image; the transcript keeps it.
     public struct MLXLanguageModel: LanguageModel {
         /// The reason the model is unavailable.
         public enum UnavailableReason: Sendable, Equatable, Hashable {
@@ -295,6 +366,10 @@ import Foundation
             }
 
             /// Additional key-value pairs injected into the chat template rendering context.
+            ///
+            /// For the prompt that a structured response is generated from,
+            /// `enable_thinking` is `false` unless you set it here,
+            /// because the model can't write a thought before the JSON.
             public var additionalContext: [String: AnyLanguageModel.JSONValue]?
 
             var additionalContextForUserInput: [String: any Sendable]? {
@@ -333,6 +408,20 @@ import Foundation
             /// Set this to `nil` to use `20` for regular generation or `64` for structured generation.
             public var repetitionContextSize: Int?
 
+            /// Additive penalty applied to tokens that appear in the recent context.
+            ///
+            /// Set this to `nil` or `0` to use no presence penalty.
+            public var presencePenalty: Float?
+
+            /// Number of recent tokens considered by the presence penalty.
+            ///
+            /// Set this to `nil` to use `20`.
+            /// Set this to `0` or less to use no presence penalty.
+            /// MLX can't use a window larger than `Int32.max`,
+            /// so when the presence penalty is active,
+            /// a larger value makes a request throw an error before the model loads.
+            public var presenceContextSize: Int?
+
             /// Creates MLX-specific generation options.
             ///
             /// - Parameters:
@@ -353,6 +442,8 @@ import Foundation
             ///     to neutralize the penalty explicitly.
             ///   - repetitionContextSize: Repetition-penalty token window. Defaults to `nil`
             ///     (`20` for regular generation or `64` for structured generation).
+            ///   - presencePenalty: Additive presence penalty. Defaults to `nil` (disabled).
+            ///   - presenceContextSize: Presence-penalty token window. Defaults to `nil` (`20`).
             public init(
                 kvCache: KVCache,
                 userInputProcessing: UserInputProcessing?,
@@ -361,7 +452,9 @@ import Foundation
                 topK: Int? = nil,
                 minP: Float? = nil,
                 repetitionPenalty: Float? = nil,
-                repetitionContextSize: Int? = nil
+                repetitionContextSize: Int? = nil,
+                presencePenalty: Float? = nil,
+                presenceContextSize: Int? = nil
             ) {
                 self.kvCache = kvCache
                 self.additionalContext = additionalContext
@@ -371,6 +464,8 @@ import Foundation
                 self.minP = minP
                 self.repetitionPenalty = repetitionPenalty
                 self.repetitionContextSize = repetitionContextSize
+                self.presencePenalty = presencePenalty
+                self.presenceContextSize = presenceContextSize
             }
 
             /// Default MLX generation options used when none are provided at runtime.
@@ -384,21 +479,74 @@ import Foundation
         }
 
         /// Controls GPU buffer-pool limits during active and idle phases.
+        ///
+        /// MLX keeps freed GPU buffers in a cache so that later allocations can reuse them.
+        /// `MLX.Memory.cacheLimit` sets the largest size of that cache.
+        /// The limit is one setting for the whole process:
+        /// all `MLXLanguageModel` instances, your app,
+        /// and any other package that uses MLX read and write the same value.
+        ///
+        /// `MLXLanguageModel` sets the limit at these times:
+        ///
+        /// - When you create a model and no generation is active,
+        ///   the model sets the idle limit.
+        /// - When a generation starts in `respond`, `streamResponse`, or a session prewarm,
+        ///   the model sets the largest ``activeCacheLimit`` of all active generations.
+        ///   A generation includes the time that it loads the model and calls tools.
+        /// - When a generation ends,
+        ///   the model sets the largest active limit of the generations that remain,
+        ///   or the idle limit if no generation remains.
+        ///   A generation that you cancel, or whose stream you stop reading,
+        ///   ends when the model and any tool that it called have stopped.
+        ///   A tool that ignores cancellation delays the end until it returns.
+        /// - When you call `removeFromCache()` or `removeAllFromCache()`,
+        ///   the model sets the idle limit.
+        ///   If ``clearCacheOnEviction`` is `true`,
+        ///   the model also calls `MLX.Memory.clearCache()`,
+        ///   which frees all cached buffers in the process.
+        ///   If a generation is active, both happen when the last one ends.
+        ///
+        /// When the model sets the idle limit, it also reduces a larger cache to that limit.
+        /// MLX frees the least recently used buffers first,
+        /// and can free more than the limit requires.
+        /// The next generation allocates again the buffers that it needs.
+        /// To keep the buffers between generations, use the same value for both limits.
+        ///
+        /// The idle limit is the largest ``idleCacheLimit``
+        /// of all configurations that models in the process have used.
+        /// The idle limit does not decrease when you remove a model from the cache.
+        /// The ``clearCacheOnEviction`` value comes from the same configuration.
+        /// If several configurations have that idle limit,
+        /// removing a model clears the cache if the value is `true` in any of them.
+        ///
+        /// The model does not read the current limit before it changes it,
+        /// and it does not restore an earlier value.
+        /// If your app or another package sets `MLX.Memory.cacheLimit`,
+        /// the model replaces that value at its next change.
+        /// Code that sets the limit during a generation
+        /// also replaces the value that the model set.
+        /// To use one limit in the whole process,
+        /// give all models a configuration that sets that value as both limits,
+        /// and do not set `MLX.Memory.cacheLimit` in other code.
         public struct GPUMemoryConfiguration: Sendable, Hashable {
-            /// The cache limit applied while at least one generation is active.
+            /// The cache limit, in bytes, applied while at least one generation is active.
+            ///
+            /// The model applies a negative value as 0, which turns the cache off.
             public var activeCacheLimit: Int
-            /// The cache limit applied when no generations are active.
+            /// The cache limit, in bytes, applied when no generations are active.
+            ///
+            /// The model applies a negative value as 0, which turns the cache off.
             public var idleCacheLimit: Int
-            /// Indicates whether MLX clears cached GPU buffers on safe eviction.
+            /// Indicates whether MLX clears cached GPU buffers after you remove a model from the cache.
             public var clearCacheOnEviction: Bool
 
             /// Creates a GPU-memory configuration for MLX generations.
             ///
             /// - Parameters:
-            ///   - activeCacheLimit: The GPU cache-limit value used during active generation.
-            ///   - idleCacheLimit: The GPU cache-limit value used while idle.
+            ///   - activeCacheLimit: The GPU cache-limit value, in bytes, used during active generation.
+            ///   - idleCacheLimit: The GPU cache-limit value, in bytes, used while idle.
             ///   - clearCacheOnEviction: A Boolean value that indicates whether to clear
-            ///     cached GPU buffers when eviction is safe.
+            ///     cached GPU buffers after you remove a model from the cache.
             public init(
                 activeCacheLimit: Int,
                 idleCacheLimit: Int,
@@ -570,7 +718,12 @@ import Foundation
         private final class SessionGenerationGate: @unchecked Sendable {
             private let lock = NSLock()
             private var activeSessions: Set<ObjectIdentifier> = []
+            private var prewarms: [ObjectIdentifier: Task<Void, Never>] = [:]
 
+            /// Reserves the session for a request, unless another request has it.
+            ///
+            /// A prewarm doesn't stop a request from taking the session,
+            /// but the request must call ``waitForPrewarm(session:)`` before it generates.
             func acquire(session: LanguageModelSession) -> Bool {
                 lock.withLock {
                     let id = ObjectIdentifier(session)
@@ -582,6 +735,47 @@ import Foundation
                 }
             }
 
+            /// Starts a prewarm, unless the session has a request or another prewarm.
+            func startPrewarm(
+                session: LanguageModelSession,
+                operation: @escaping @Sendable () async -> Void
+            ) -> Task<Void, Never>? {
+                lock.withLock {
+                    let id = ObjectIdentifier(session)
+                    guard !activeSessions.contains(id), prewarms[id] == nil else {
+                        return nil
+                    }
+                    let task = Task {
+                        await operation()
+                        finishPrewarm(session: session)
+                    }
+                    prewarms[id] = task
+                    return task
+                }
+            }
+
+            /// Waits for a prewarm that started before the session's request.
+            ///
+            /// Throws `CancellationError` if the request is cancelled, and lets the prewarm go on.
+            func waitForPrewarm(session: LanguageModelSession) async throws {
+                if let prewarm = lock.withLock({ prewarms[ObjectIdentifier(session)] }) {
+                    // Waiting for the stream ends on cancellation, which waiting for a task's value doesn't.
+                    let (finished, continuation) = AsyncStream<Never>.makeStream()
+                    Task {
+                        await prewarm.value
+                        continuation.finish()
+                    }
+                    for await _ in finished {}
+                }
+                try Task.checkCancellation()
+            }
+
+            private func finishPrewarm(session: LanguageModelSession) {
+                lock.withLock {
+                    prewarms[ObjectIdentifier(session)] = nil
+                }
+            }
+
             func release(session: LanguageModelSession) {
                 _ = lock.withLock {
                     activeSessions.remove(ObjectIdentifier(session))
@@ -589,85 +783,128 @@ import Foundation
             }
         }
 
-        private final class GPUMemoryManager: @unchecked Sendable {
-            static let shared = GPUMemoryManager()
-
-            private let lock = NSLock()
-            private var knownConfigs: Set<GPUMemoryConfiguration> = []
-            private var activeScopes: [UUID: GPUMemoryConfiguration] = [:]
-
-            private init() {
-                MLX.Memory.cacheLimit = GPUMemoryConfiguration.automatic.idleCacheLimit
-            }
-
-            func register(_ configuration: GPUMemoryConfiguration) {
-                var cacheLimitToSet: Int?
-                lock.withLock {
-                    knownConfigs.insert(configuration)
-                    if activeScopes.isEmpty {
-                        cacheLimitToSet = effectiveIdleLimit()
+        /// Sets MLX's cache limit for the generations of every model in the process.
+        ///
+        /// See ``GPUMemoryConfiguration`` for the rules.
+        final class GPUMemoryManager: Sendable {
+            /// The manager that models share, because MLX has one cache for the process.
+            static let shared = GPUMemoryManager(
+                setCacheLimit: { limit in ignoringMLXErrors { MLX.Memory.cacheLimit = limit } },
+                trimCache: {
+                    ignoringMLXErrors {
+                        // MLX reduces the cache to its limit only at its next allocation,
+                        // which an idle process might never make, so make one.
+                        // One byte can't take a larger buffer out of the cache before MLX checks the limit.
+                        _ = MLXArray(false)
                     }
+                },
+                clearCache: { ignoringMLXErrors { MLX.Memory.clearCache() } }
+            )
+
+            private struct State {
+                /// Every configuration that a model has used.
+                var configurations: Set<GPUMemoryConfiguration> = []
+                var activeScopes: [UUID: GPUMemoryConfiguration] = [:]
+                /// Whether a model was removed since the process was last idle.
+                var isEvictionPending = false
+
+                /// The limit that applies now.
+                ///
+                /// MLX reads the limit as an unsigned number,
+                /// so a negative one would turn the limit off.
+                var cacheLimit: Int { max(0, activeScopes.values.map(\.activeCacheLimit).max() ?? idleCacheLimit) }
+
+                var clearsCacheOnEviction: Bool {
+                    policies.contains { $0.idleCacheLimit == idleCacheLimit && $0.clearCacheOnEviction }
                 }
-                if let cacheLimitToSet {
-                    MLX.Memory.cacheLimit = cacheLimitToSet
+
+                private var idleCacheLimit: Int { policies.map(\.idleCacheLimit).max() ?? 0 }
+
+                private var policies: Set<GPUMemoryConfiguration> {
+                    configurations.isEmpty ? [.automatic] : configurations
                 }
             }
 
+            private let state = Locked(State())
+            private let setCacheLimit: @Sendable (Int) -> Void
+            private let trimCache: @Sendable () -> Void
+            private let clearCache: @Sendable () -> Void
+
+            /// Creates a manager.
+            ///
+            /// Tests pass functions that record the calls and don't change MLX's settings.
+            ///
+            /// - Parameters:
+            ///   - setCacheLimit: Sets the limit, and can leave a larger cache as it is.
+            ///   - trimCache: Reduces the cache to the limit.
+            ///   - clearCache: Frees the whole cache.
+            init(
+                setCacheLimit: @escaping @Sendable (Int) -> Void,
+                trimCache: @escaping @Sendable () -> Void,
+                clearCache: @escaping @Sendable () -> Void
+            ) {
+                self.setCacheLimit = setCacheLimit
+                self.trimCache = trimCache
+                self.clearCache = clearCache
+            }
+
+            /// Includes a new model's configuration in the idle limit.
+            func register(_ configuration: GPUMemoryConfiguration) {
+                updateIdleCache { $0.configurations.insert(configuration) }
+            }
+
+            /// Starts a scope that uses the GPU.
             func markActive(_ configuration: GPUMemoryConfiguration) -> UUID {
                 let id = UUID()
-                let cacheLimitToSet = lock.withLock {
-                    knownConfigs.insert(configuration)
-                    activeScopes[id] = configuration
-                    return effectiveActiveLimit()
+                state.withLock { state in
+                    state.configurations.insert(configuration)
+                    state.activeScopes[id] = configuration
+                    // Set the limit under the lock here and below,
+                    // so that two scopes can't apply their limits in the wrong order.
+                    setCacheLimit(state.cacheLimit)
                 }
-                MLX.Memory.cacheLimit = cacheLimitToSet
                 return id
             }
 
+            /// Ends a scope. Its work must have stopped and released the model.
             func markIdle(scope id: UUID) {
-                let cacheLimitToSet = lock.withLock {
-                    activeScopes.removeValue(forKey: id)
-                    if activeScopes.isEmpty {
-                        return effectiveIdleLimit()
-                    }
-                    return effectiveActiveLimit()
-                }
-                MLX.Memory.cacheLimit = cacheLimitToSet
-            }
-
-            func evictIfSafe() {
-                var shouldUpdateCacheLimit = false
-                var cacheLimitToSet = 0
-                var shouldClearCache = false
-                lock.withLock {
-                    guard activeScopes.isEmpty else { return }
-                    shouldUpdateCacheLimit = true
-                    cacheLimitToSet = effectiveIdleLimit()
-                    shouldClearCache = shouldClearOnEviction()
-                }
-                guard shouldUpdateCacheLimit else { return }
-                MLX.Memory.cacheLimit = cacheLimitToSet
-                if shouldClearCache {
-                    MLX.Memory.clearCache()
+                updateIdleCache { state in
+                    state.activeScopes[id] = nil
+                    if !state.activeScopes.isEmpty { setCacheLimit(state.cacheLimit) }
                 }
             }
 
-            private func effectiveActiveLimit() -> Int {
-                let limits = activeScopes.values.map(\.activeCacheLimit)
-                return limits.max() ?? effectiveIdleLimit()
+            /// Runs an operation in a scope.
+            func withScope<T>(
+                _ configuration: GPUMemoryConfiguration,
+                isolation: isolated (any Actor)? = #isolation,
+                _ operation: () async throws -> T
+            ) async rethrows -> T {
+                let scope = markActive(configuration)
+                defer { markIdle(scope: scope) }
+                return try await operation()
             }
 
-            private func idlePolicyConfiguration() -> GPUMemoryConfiguration {
-                knownConfigs.max(by: { $0.idleCacheLimit < $1.idleCacheLimit })
-                    ?? GPUMemoryConfiguration.automatic
+            /// Applies the idle limit and the eviction policy after a model is removed,
+            /// now or when the last active scope ends.
+            func evict() {
+                updateIdleCache { $0.isEvictionPending = true }
             }
 
-            private func effectiveIdleLimit() -> Int {
-                idlePolicyConfiguration().idleCacheLimit
-            }
-
-            private func shouldClearOnEviction() -> Bool {
-                idlePolicyConfiguration().clearCacheOnEviction
+            /// Changes the state, then applies the idle limit and any pending eviction if no scope is active.
+            private func updateIdleCache(_ change: (inout State) -> Void) {
+                let reduceCache: (@Sendable () -> Void)? = state.withLock { state in
+                    change(&state)
+                    guard state.activeScopes.isEmpty else { return nil }
+                    setCacheLimit(state.cacheLimit)
+                    defer { state.isEvictionPending = false }
+                    return state.isEvictionPending && state.clearsCacheOnEviction ? clearCache : trimCache
+                }
+                // Clearing the cache takes MLX's evaluation lock,
+                // which another thread can hold while it schedules GPU work, so this runs after the lock.
+                // If a scope starts in the meantime, trimming uses its limit,
+                // and clearing takes only buffers that it could have reused.
+                reduceCache?()
             }
         }
 
@@ -684,7 +921,17 @@ import Foundation
         public let directory: URL?
 
         /// GPU memory behavior used for this model's generation scopes.
+        ///
+        /// The model applies these limits to MLX's cache limit,
+        /// which is one setting for the whole process.
+        /// See ``GPUMemoryConfiguration`` for when the model changes the limit.
         public let gpuMemory: GPUMemoryConfiguration
+
+        /// The manager that applies `gpuMemory`.
+        private let memoryManager: GPUMemoryManager
+
+        /// The cache that keeps the loaded model.
+        private let modelCache: ModelContextCache
 
         /// Creates an MLX language model.
         ///
@@ -699,11 +946,50 @@ import Foundation
             directory: URL? = nil,
             gpuMemory: GPUMemoryConfiguration = .automatic
         ) {
+            self.init(
+                modelId: modelId,
+                hub: hub,
+                directory: directory,
+                gpuMemory: gpuMemory,
+                memoryManager: .shared,
+                modelCache: sharedModelCache
+            )
+        }
+
+        /// Creates a model with its own model cache, for tests.
+        ///
+        /// Tests run at the same time, and models in other tests could evict this one from the shared cache.
+        init(
+            modelId: String,
+            directory: URL? = nil,
+            gpuMemory: GPUMemoryConfiguration = .automatic,
+            memoryManager: GPUMemoryManager
+        ) {
+            self.init(
+                modelId: modelId,
+                hub: nil,
+                directory: directory,
+                gpuMemory: gpuMemory,
+                memoryManager: memoryManager,
+                modelCache: ModelContextCache(countLimit: 1)
+            )
+        }
+
+        private init(
+            modelId: String,
+            hub: HubClient?,
+            directory: URL?,
+            gpuMemory: GPUMemoryConfiguration,
+            memoryManager: GPUMemoryManager,
+            modelCache: ModelContextCache
+        ) {
             self.modelId = modelId
             self.hub = hub
             self.directory = directory
             self.gpuMemory = gpuMemory
-            GPUMemoryManager.shared.register(gpuMemory)
+            self.memoryManager = memoryManager
+            self.modelCache = modelCache
+            memoryManager.register(gpuMemory)
         }
 
         /// The current availability of this model in memory.
@@ -728,14 +1014,14 @@ import Foundation
             let key = directory?.absoluteString ?? modelId
             await modelCache.removeAndCancel(for: key)
             Self.removeSessionCaches(forModelKey: modelSessionCacheKey())
-            GPUMemoryManager.shared.evictIfSafe()
+            memoryManager.evict()
         }
 
         /// Removes all MLX models from the shared cache and cancels in-flight loads.
         public static func removeAllFromCache() async {
-            await modelCache.removeAllAndCancel()
+            await sharedModelCache.removeAllAndCancel()
             sessionKVCache.removeAll()
-            GPUMemoryManager.shared.evictIfSafe()
+            GPUMemoryManager.shared.evict()
         }
 
         /// Makes `context` this model's loaded context, in place of the one it would load.
@@ -1036,14 +1322,6 @@ import Foundation
             setSessionCache(entry, for: session)
         }
 
-        private func beginGenerationScope() -> UUID {
-            GPUMemoryManager.shared.markActive(gpuMemory)
-        }
-
-        private func endGenerationScope(_ id: UUID) {
-            GPUMemoryManager.shared.markIdle(scope: id)
-        }
-
         private func mlxToolSpecs(for tools: [any Tool]) -> [ToolSpec]? {
             tools.isEmpty ? nil : tools.map { convertToolToMLXSpec($0) }
         }
@@ -1104,17 +1382,56 @@ import Foundation
             includeSchemaInPrompt: Bool,
             options: GenerationOptions
         ) async throws -> LanguageModelSession.Response<Content> where Content: Generable {
+            try validatePresencePenalty(options)
             guard Self.acquireGenerationSlot(for: session) else {
                 throw Self.concurrentSessionError()
             }
             defer { Self.releaseGenerationSlot(for: session) }
+            return try await respondInGenerationSlot(
+                within: session,
+                to: prompt,
+                generating: type,
+                schema: schema,
+                includeSchemaInPrompt: includeSchemaInPrompt,
+                options: options
+            )
+        }
 
+        /// Responds to a request that has the session's generation slot.
+        private func respondInGenerationSlot<Content>(
+            within session: LanguageModelSession,
+            to prompt: Prompt,
+            generating type: Content.Type,
+            schema: GenerationSchema,
+            includeSchemaInPrompt: Bool,
+            options: GenerationOptions
+        ) async throws -> LanguageModelSession.Response<Content> where Content: Generable {
+            try await Self.sessionGenerationGate.waitForPrewarm(session: session)
+            // The model is released when the operation returns, before the scope ends.
+            return try await memoryManager.withScope(gpuMemory) {
+                try await generateResponse(
+                    within: session,
+                    to: prompt,
+                    generating: type,
+                    schema: schema,
+                    includeSchemaInPrompt: includeSchemaInPrompt,
+                    options: options
+                )
+            }
+        }
+
+        private func generateResponse<Content>(
+            within session: LanguageModelSession,
+            to prompt: Prompt,
+            generating type: Content.Type,
+            schema: GenerationSchema,
+            includeSchemaInPrompt: Bool,
+            options: GenerationOptions
+        ) async throws -> LanguageModelSession.Response<Content> where Content: Generable {
             // Get cached or load fresh ModelContext
             let loaded = try await loadContext(modelId: modelId, hub: hub, directory: directory)
             defer { withExtendedLifetime(loaded) {} }
             let context = loaded.context
-            let generationScope = beginGenerationScope()
-            defer { endGenerationScope(generationScope) }
 
             // Map AnyLanguageModel GenerationOptions to MLX GenerateParameters
             let generateParameters = toGenerateParameters(options)
@@ -1157,7 +1474,12 @@ import Foundation
                     processing: userInputProcessing,
                     additionalContext: additionalContext
                 )
-                let lmInput = try await context.processor.prepare(input: userInput)
+                let lmInput = try await context.processor.prepare(
+                    input: context.loadingWebImages(in: userInput, for: session)
+                )
+                // After a stream is cancelled, such as while a tool ran,
+                // the session's cache belongs to the next request.
+                try Task.checkCancellation()
                 // Generate
                 let resolved = try startGeneration(
                     session: session,
@@ -1195,15 +1517,13 @@ import Foundation
                         break
                     }
                 }
-                // The stream ends early when the task is cancelled,
-                // so the text is incomplete and stays out of the transcript.
                 // Generation goes on for a moment after the stream ends,
                 // so wait until it stops using the model and cache.
+                await resolved.task.value
+                // The stream ends early when the task is cancelled,
+                // so the text is incomplete and stays out of the transcript.
                 // The cache may hold part of the response, so it isn't stored.
-                if Task.isCancelled {
-                    await resolved.task.value
-                    throw CancellationError()
-                }
+                try Task.checkCancellation()
                 if let rejectedToolCall {
                     throw MLXLMCommon.RejectedToolCallError(rejectedToolCall)
                 }
@@ -1296,7 +1616,8 @@ import Foundation
                 prompt: prompt,
                 schema: schema,
                 options: options,
-                includeSchemaInPrompt: includeSchemaInPrompt
+                includeSchemaInPrompt: includeSchemaInPrompt,
+                session: session
             )
             try Task.checkCancellation()
             usage.add(structuredUsage)
@@ -1354,15 +1675,45 @@ import Foundation
         ) -> sending LanguageModelSession.ResponseStream<Content> where Content: Generable {
             guard type == String.self else {
                 return streamStructuredResponse(within: session) {
-                    try await self.respond(
-                        within: session,
-                        to: prompt,
-                        generating: type,
-                        schema: schema,
-                        includeSchemaInPrompt: includeSchemaInPrompt,
-                        options: options
-                    )
+                    try validatePresencePenalty(options)
+                    try Task.checkCancellation()
+                    guard Self.acquireGenerationSlot(for: session) else {
+                        throw Self.concurrentSessionError()
+                    }
+                    let didReleaseGenerationSlot = Locked(false)
+                    @Sendable func finishGenerationSlot() {
+                        didReleaseGenerationSlot.withLock { done in
+                            if !done {
+                                Self.releaseGenerationSlot(for: session)
+                                done = true
+                            }
+                        }
+                    }
+                    defer { finishGenerationSlot() }
+                    // The consumer of a cancelled stream can start another request
+                    // before the model stops.
+                    return try await withTaskCancellationHandler {
+                        try await self.respondInGenerationSlot(
+                            within: session,
+                            to: prompt,
+                            generating: type,
+                            schema: schema,
+                            includeSchemaInPrompt: includeSchemaInPrompt,
+                            options: options
+                        )
+                    } onCancel: {
+                        finishGenerationSlot()
+                    }
                 }
+            }
+            do {
+                try validatePresencePenalty(options)
+            } catch {
+                let stream: AsyncThrowingStream<LanguageModelSession.ResponseStream<Content>.Snapshot, any Error> =
+                    .init { continuation in
+                        continuation.finish(throwing: error)
+                    }
+                return LanguageModelSession.ResponseStream(stream: stream)
             }
             guard Self.acquireGenerationSlot(for: session) else {
                 let error = Self.concurrentSessionError()
@@ -1377,23 +1728,14 @@ import Foundation
             let hub = self.hub
             let directory = self.directory
             let gpuMemory = self.gpuMemory
+            let memoryManager = self.memoryManager
 
             let stream: AsyncThrowingStream<LanguageModelSession.ResponseStream<Content>.Snapshot, any Error> = .init {
                 continuation in
-                let didEndScope = Locked(false)
                 let didReleaseGenerationSlot = Locked(false)
-                let generationScope = GPUMemoryManager.shared.markActive(gpuMemory)
+                let generationScope = memoryManager.markActive(gpuMemory)
 
                 let task = Task { @Sendable in
-                    func finishScope() {
-                        didEndScope.withLock { done in
-                            if !done {
-                                GPUMemoryManager.shared.markIdle(scope: generationScope)
-                                done = true
-                            }
-                        }
-                    }
-
                     func finishGenerationSlot() {
                         didReleaseGenerationSlot.withLock { done in
                             if !done {
@@ -1403,7 +1745,11 @@ import Foundation
                         }
                     }
 
+                    var failure: (any Error)?
                     do {
+                        // The stream can end during the wait, and another request can take the session.
+                        try await Self.sessionGenerationGate.waitForPrewarm(session: session)
+
                         // Get cached or load fresh ModelContext
                         let loaded = try await loadContext(modelId: modelId, hub: hub, directory: directory)
                         defer { withExtendedLifetime(loaded) {} }
@@ -1456,7 +1802,9 @@ import Foundation
                                 processing: userInputProcessing,
                                 additionalContext: additionalContext
                             )
-                            let lmInput = try await context.processor.prepare(input: userInput)
+                            let lmInput = try await context.processor.prepare(
+                                input: context.loadingWebImages(in: userInput, for: session)
+                            )
                             // After cancellation, such as while a tool ran,
                             // the session's cache belongs to the next request.
                             try Task.checkCancellation()
@@ -1500,15 +1848,14 @@ import Foundation
                                     yieldSnapshot()
                                 }
                             }
-                            // As in `respond`, the stream ends early when the task is cancelled,
+                            // Leaving the loop at the check above doesn't end the stream,
+                            // so generation would go on to its last token.
+                            if Task.isCancelled { resolved.task.cancel() }
+                            // As in `respond`, generation goes on for a moment after the stream ends.
+                            await resolved.task.value
+                            // The stream ends early when the task is cancelled,
                             // so the round is incomplete, and the cache may hold part of it.
-                            if Task.isCancelled {
-                                // Leaving the loop at the check above doesn't end the stream,
-                                // so generation would go on to its last token.
-                                resolved.task.cancel()
-                                await resolved.task.value
-                                throw CancellationError()
-                            }
+                            try Task.checkCancellation()
                             if let rejectedToolCall {
                                 throw MLXLMCommon.RejectedToolCallError(rejectedToolCall)
                             }
@@ -1574,26 +1921,19 @@ import Foundation
                                 yieldSnapshot()
                             }
                         }
-
-                        finishScope()
-                        finishGenerationSlot()
-                        continuation.finish()
                     } catch {
-                        finishScope()
-                        finishGenerationSlot()
-                        continuation.finish(throwing: error)
+                        failure = error
                     }
+                    // The model isn't in use here, even if the consumer has cancelled the stream.
+                    memoryManager.markIdle(scope: generationScope)
+                    finishGenerationSlot()
+                    continuation.finish(throwing: failure)
                 }
                 continuation.onTermination = { _ in
                     // Cancel before another request can start on the session,
                     // so that the task doesn't store its cache over the request's.
+                    // The task ends the memory scope when the model stops.
                     task.cancel()
-                    didEndScope.withLock { done in
-                        if !done {
-                            GPUMemoryManager.shared.markIdle(scope: generationScope)
-                            done = true
-                        }
-                    }
                     didReleaseGenerationSlot.withLock { done in
                         if !done {
                             Self.releaseGenerationSlot(for: session)
@@ -1616,19 +1956,23 @@ import Foundation
             }
         }
 
-        /// Fills the session cache with the session's instructions.
+        /// Fills the session cache with the session's instructions, unless the session is busy.
+        ///
+        /// A request that starts in the meantime waits for this to finish.
         internal func prewarmSessionCache(for session: LanguageModelSession) async {
+            let prewarm = Self.sessionGenerationGate.startPrewarm(session: session) {
+                await fillSessionCache(for: session)
+            }
+            await prewarm?.value
+        }
+
+        private func fillSessionCache(for session: LanguageModelSession) async {
             let modelId = self.modelId
             let hub = self.hub
             let directory = self.directory
 
-            guard Self.acquireGenerationSlot(for: session) else {
-                return
-            }
-            defer { Self.releaseGenerationSlot(for: session) }
-
-            let generationScope = beginGenerationScope()
-            defer { endGenerationScope(generationScope) }
+            let generationScope = memoryManager.markActive(gpuMemory)
+            defer { memoryManager.markIdle(scope: generationScope) }
 
             do {
                 let loaded = try await loadContext(modelId: modelId, hub: hub, directory: directory)
@@ -1706,6 +2050,21 @@ import Foundation
         }
     }
 
+    /// Throws if the presence penalty is active
+    /// and MLX can't make a token window of the requested size.
+    ///
+    /// MLX makes a window only for a nonzero penalty and a positive size,
+    /// and converts the size to `Int32`, which stops the process if the size is larger.
+    /// Both ``toGenerateParameters(_:)`` and ``toStructuredGenerateParameters(_:)``
+    /// pass the same presence values, so one check covers both.
+    func validatePresencePenalty(_ options: GenerationOptions) throws {
+        guard let custom = options[custom: MLXLanguageModel.self],
+            let penalty = custom.presencePenalty, penalty != 0,
+            let size = custom.presenceContextSize, size > Int(Int32.max)
+        else { return }
+        throw MLXPresenceContextSizeError()
+    }
+
     func toGenerateParameters(_ options: GenerationOptions) -> MLXLMCommon.GenerateParameters {
         let custom = options[custom: MLXLanguageModel.self]
         let derived = samplingDerivedParameters(from: options)
@@ -1721,6 +2080,8 @@ import Foundation
             minP: custom?.minP ?? 0.0,
             repetitionPenalty: custom?.repetitionPenalty,
             repetitionContextSize: custom?.repetitionContextSize ?? 20,
+            presencePenalty: custom?.presencePenalty,
+            presenceContextSize: custom?.presenceContextSize ?? 20,
             seed: derived.seed
         )
     }
@@ -1741,6 +2102,8 @@ import Foundation
             minP: custom?.minP ?? 0.0,
             repetitionPenalty: custom?.repetitionPenalty ?? 1.1,
             repetitionContextSize: custom?.repetitionContextSize ?? 64,
+            presencePenalty: custom?.presencePenalty,
+            presenceContextSize: custom?.presenceContextSize ?? 20,
             seed: derived.seed
         )
     }
@@ -2083,6 +2446,16 @@ import Foundation
         }
     }
 
+    /// The presence penalty is active, and its context size is larger than MLX supports (`Int32.max`).
+    ///
+    /// This isn't a case of ``MLXLanguageModelError``,
+    /// because a new case would stop an exhaustive switch over that enumeration from compiling.
+    struct MLXPresenceContextSizeError: LocalizedError {
+        var errorDescription: String? {
+            "Presence context size is larger than MLX supports (\(Int32.max) tokens)"
+        }
+    }
+
     private func generateStructuredJSON(
         context: ModelContext,
         tokenCache: StructuredGenerationTokenCache,
@@ -2091,7 +2464,8 @@ import Foundation
         prompt: Prompt,
         schema: GenerationSchema,
         options: GenerationOptions,
-        includeSchemaInPrompt: Bool
+        includeSchemaInPrompt: Bool,
+        session: LanguageModelSession
     ) async throws -> (String, LanguageModelSession.Usage) {
         let maxTokens = options.maximumResponseTokens ?? 512
         let generateParameters = toStructuredGenerateParameters(options)
@@ -2104,7 +2478,13 @@ import Foundation
         let schemaPrompt = includeSchemaInPrompt ? schema.schemaPrompt() : nil
         let chat = normalizeChatForStructuredGeneration(baseChat, schemaPrompt: schemaPrompt)
 
-        let additionalContext = options[custom: MLXLanguageModel.self]?.additionalContextForUserInput
+        // The generator starts with the JSON, so a model such as Qwen3 can't write its thought first.
+        // Its chat template writes an empty thought instead when this variable is false.
+        // A template that doesn't read the variable ignores it.
+        var additionalContext: [String: any Sendable] = ["enable_thinking": false]
+        if let custom = options[custom: MLXLanguageModel.self]?.additionalContextForUserInput {
+            additionalContext.merge(custom) { _, appValue in appValue }
+        }
         let userInputProcessing =
             options[custom: MLXLanguageModel.self]?.processingForUserInput
             ?? .init(resize: nil)
@@ -2115,7 +2495,7 @@ import Foundation
             tools: nil,
             additionalContext: additionalContext,
         )
-        let lmInput = try await context.processor.prepare(input: userInput)
+        let lmInput = try await context.processor.prepare(input: context.loadingWebImages(in: userInput, for: session))
 
         let backend = try MLXTokenBackend(
             context: context,
@@ -2139,9 +2519,10 @@ import Foundation
         )
     }
 
-    /// Merges system prompts and schema instructions into a user message.
+    /// Merges system prompts into the first user message, and the schema into the last one,
+    /// because a model overlooks a schema in an earlier request than the one that it answers.
     /// Consecutive messages with the same role are merged to reduce prompt tokens.
-    private func normalizeChatForStructuredGeneration(
+    func normalizeChatForStructuredGeneration(
         _ chat: [MLXLMCommon.Chat.Message],
         schemaPrompt: String?
     ) -> [MLXLMCommon.Chat.Message] {
@@ -2150,8 +2531,6 @@ import Foundation
         }
 
         var systemMessageParts: [String] = []
-        systemMessageParts.append(schemaPrompt)
-
         var messages: [MLXLMCommon.Chat.Message] = []
         messages.reserveCapacity(chat.count)
 
@@ -2162,7 +2541,13 @@ import Foundation
             }
 
             if let last = messages.last, last.role == message.role {
-                let merged = MLXLMCommon.Chat.Message(role: last.role, content: "\(last.content)\n\(message.content)")
+                let merged = MLXLMCommon.Chat.Message(
+                    role: last.role,
+                    content: "\(last.content)\n\(message.content)",
+                    images: last.images + message.images,
+                    videos: last.videos + message.videos,
+                    audios: last.audios + message.audios
+                )
                 messages.removeLast()
                 messages.append(merged)
             } else {
@@ -2176,17 +2561,20 @@ import Foundation
             .filter { !$0.isEmpty }
             .joined(separator: "\n\n")
 
-        guard !systemPrefix.isEmpty else {
-            return messages
+        func prepend(_ text: String, toUserMessageAt index: Int?) {
+            if let index {
+                messages[index].content = "\(text)\n\n\(messages[index].content)"
+            } else {
+                messages.insert(.init(role: .user, content: text), at: 0)
+            }
         }
-
-        if let firstUserIndex = messages.firstIndex(where: { $0.role == .user }) {
-            let existing = messages[firstUserIndex].content
-            messages[firstUserIndex] = MLXLMCommon.Chat.Message(role: .user, content: "\(systemPrefix)\n\n\(existing)")
-            return messages
+        if !systemPrefix.isEmpty {
+            prepend(systemPrefix, toUserMessageAt: messages.firstIndex { $0.role == .user })
         }
-
-        messages.insert(.init(role: .user, content: systemPrefix), at: 0)
+        prepend(
+            schemaPrompt.trimmingCharacters(in: .whitespacesAndNewlines),
+            toUserMessageAt: messages.lastIndex { $0.role == .user }
+        )
         return messages
     }
 
@@ -2301,6 +2689,10 @@ import Foundation
             return filtered.isEmpty
         }
 
+        func isByteToken(_ token: Int) -> Bool {
+            tokenizer.convertIdToToken(token).map(Self.isBytePiece) ?? false
+        }
+
         private static func buildTokensExcludedFromRepetitionPenalty(tokenizer: any MLXLMCommon.Tokenizer) -> Set<Int> {
             let excludedTexts = ["{", "}", "[", "]", ",", ":", "\""]
             var excluded = Set<Int>()
@@ -2325,7 +2717,12 @@ import Foundation
             return decoded.isEmpty ? nil : decoded
         }
 
+        func text(of tokens: [Int], after previous: Int) -> String {
+            text(of: tokens, after: previous) { tokenizer.decode(tokenIds: $0, skipSpecialTokens: false) }
+        }
+
         mutating func decode(_ token: Int) async throws {
+            try Task.checkCancellation()
             let inputText = MLXLMCommon.LMInput.Text(tokens: MLXArray([Int32(token)]))
             let output = model(
                 inputText[text: .newAxis],
